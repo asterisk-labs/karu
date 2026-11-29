@@ -3,7 +3,7 @@
 // Karu reads local paths, HTTP URLs, and objects in S3, GCS, Azure,
 // Hugging Face, and Source Cooperative.
 //
-// Copyright (c) 2026 Asterisk Labs. MIT.
+// Copyright (c) 2026, Asterisk Labs. BSD-3-Clause.
 #ifndef KARU_H
 #define KARU_H
 

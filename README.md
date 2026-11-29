@@ -8,7 +8,7 @@
     <a href="https://codecov.io/gh/asterisk-labs/karu"><img src="https://codecov.io/gh/asterisk-labs/karu/graph/badge.svg?branch=main" alt="Coverage"/></a>
     <a href="https://github.com/asterisk-labs/karu/releases"><img src="https://img.shields.io/github/v/release/asterisk-labs/karu?color=4E04EB&style=flat-square" alt="Release"/></a>
     <img src="https://img.shields.io/badge/C%2B%2B-23-4E04EB?style=flat-square" alt="C++23"/>
-    <a href="#license"><img src="https://img.shields.io/badge/license-MIT-2b8a3e?style=flat-square" alt="MIT license"/></a>
+    <a href="#license"><img src="https://img.shields.io/badge/license-BSD--3--Clause-2b8a3e?style=flat-square" alt="BSD 3-Clause license"/></a>
   </p>
   <p><i>karu is the Quechua word for far.</i></p>
 </div>
@@ -62,7 +62,7 @@ Coding agents can install the Karu skill with `npx skills add asterisk-labs/karu
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+BSD 3-Clause. See [`LICENSE`](LICENSE).
 
 <div align="center">
   <br>

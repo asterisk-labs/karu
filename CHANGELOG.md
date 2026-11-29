@@ -4,6 +4,13 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-11-29
+
+### Changed
+
+- Karu is now licensed under the BSD 3-Clause License. Earlier releases remain
+  under the MIT License.
+
 ## [0.5.0] - 2026-11-21
 
 ### Added
@@ -156,7 +163,8 @@ Notable user-visible changes are recorded here.
 
 First public release.
 
-[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/asterisk-labs/karu/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/asterisk-labs/karu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/asterisk-labs/karu/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/asterisk-labs/karu/compare/v0.2.3...v0.3.0
