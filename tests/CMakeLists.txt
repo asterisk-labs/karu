@@ -43,6 +43,11 @@ target_link_libraries(karu_c_api_test PRIVATE karu::karu)
 karu_instrument_test(karu_c_api_test)
 add_test(NAME karu_c_api COMMAND karu_c_api_test)
 
+add_executable(karu_oom_test test_oom.cpp)
+target_link_libraries(karu_oom_test PRIVATE karu::karu)
+karu_configure_cpp_test(karu_oom_test)
+add_test(NAME karu_oom COMMAND karu_oom_test)
+
 # The canonical skill documents one release. Keep its portable .agents wrapper, links,
 # public documentation versions and configuration option inventories honest without a build step.
 add_test(NAME karu_agent_skill
