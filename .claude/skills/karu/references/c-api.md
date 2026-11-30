@@ -87,10 +87,10 @@ vcpkg toolchain file.
 | 1 | `KARU_END` | `batch drained` | `karu_batch_next` |
 | 2 | `KARU_TIMEOUT` | `timed out` | a `karu_batch_next` wait that expired; a read whose `KARU_REQUEST_TIMEOUT` expired; a killed `credential_process` |
 | -1 | `KARU_ERR_URI` | `malformed URI` | `karu_resolve` |
-| -2 | `KARU_ERR_UNSUPPORTED` | `unsupported virtual filesystem` | `/vsizip/` and other handlers; an ETag on a local file |
-| -3 | `KARU_ERR_INVALID` | `invalid argument` | null arguments, empty or unbounded requests, bad submit options, internal C++ exceptions |
+| -2 | `KARU_ERR_UNSUPPORTED` | `unsupported operation` | `/vsizip/` and other handlers; an ETag on a local file |
+| -3 | `KARU_ERR_INVALID` | `invalid argument` | null arguments, empty or unbounded requests, bad submit options, internal logic errors |
 | -4 | `KARU_ERR_NOMEM` | `out of memory` | Karu-owned buffers, staging, handles |
-| -5 | `KARU_ERR_IO` | `file error` | open or read of a local file |
+| -5 | `KARU_ERR_IO` | `file error` | open or read of a local file; C++ runtime and system errors (`KARU_ERR_NOMEM` when no thread can start) |
 | -6 | `KARU_ERR_NETWORK` | `network error` | connection, DNS, TLS, truncated bodies, refused redirect protocols |
 | -7 | `KARU_ERR_HTTP` | `http error` | other HTTP statuses, bad `Content-Range`, ignored `Range` over the limit, blocked or unfollowed redirects |
 | -8 | `KARU_ERR_RANGE` | `range past end of object` | HTTP 416, an object ending inside the request, a read leaving its window |

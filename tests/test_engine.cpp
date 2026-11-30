@@ -1,3 +1,4 @@
+#include "error.hpp"
 #include "karu/karu.h"
 #include "karu/karu.hpp"
 #include "locator.hpp"
@@ -181,6 +182,17 @@ void test_windows_allocations_and_errors() {
     EQ(karu_resolve("/vsizip/archive.zip/file", &malformed), KARU_ERR_UNSUPPORTED);
     EQ(karu_resolve(nullptr, &malformed), KARU_ERR_INVALID);
     OK(std::strlen(karu_last_error()) > 0);
+
+    // Out-of-memory handlers report through the two-part form, which truncates the
+    // same way.
+    karu::set_error("karu_client_submit", "out of memory");
+    EQS(karu_last_error(), "karu_client_submit: out of memory");
+    karu::set_error(std::string(600, 'x'), "lost");
+    EQS(karu_last_error(), std::string(511, 'x'));
+    // A two-byte character that does not fit is dropped whole.
+    karu::set_error(std::string(510, 'x') + "\xC3\xA9");
+    EQS(karu_last_error(), std::string(510, 'x'));
+    karu_clear_error();
 
     karu_locator_free(missing);
     karu_locator_free(window);

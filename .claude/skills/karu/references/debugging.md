@@ -35,8 +35,8 @@ the stable part of each message.
 | Input | Status | Message | Fix |
 | --- | --- | --- | --- |
 | `""` | `malformed URI` | `empty URI` | pass a path |
-| `/vsizip/archive.zip/a.tif` | `unsupported virtual filesystem` | `unsupported virtual filesystem '/vsizip/'; Karu supports /vsisubfile/, /vsicurl/, /vsis3/, /vsigs/, /vsiaz/, /vsiadls/, /vsihf/ and /vsisource/ (no *_streaming aliases)` | address the member with `/vsisubfile/OFFSET_SIZE,<archive>` |
-| `/vsis3_streaming/bucket/key` | `unsupported virtual filesystem` | same, naming `'/vsis3_streaming/'` | use `/vsis3/` |
+| `/vsizip/archive.zip/a.tif` | `unsupported operation` | `unsupported virtual filesystem '/vsizip/'; Karu supports /vsisubfile/, /vsicurl/, /vsis3/, /vsigs/, /vsiaz/, /vsiadls/, /vsihf/ and /vsisource/ (no *_streaming aliases)` | address the member with `/vsisubfile/OFFSET_SIZE,<archive>` |
+| `/vsis3_streaming/bucket/key` | `unsupported operation` | same, naming `'/vsis3_streaming/'` | use `/vsis3/` |
 | `s3://bucket` | `malformed URI` | `expected s3://bucket/key in 'bucket'` | include a key |
 | `ftp://host/object`, `S3://b/k` | `malformed URI` | `unknown scheme in 'ftp://host/object'` | supported schemes are lowercase |
 | `/vsicurl/s3://bucket/key` | `malformed URI` | `/vsicurl/ target must be an HTTP URL` | use `/vsis3/bucket/key` |
@@ -100,7 +100,7 @@ All `KARU_ERR_INVALID`, and nothing was submitted:
 | `range past end of object`, `got=6` | `/data/a.bin: object ended at byte 4096 while reading [4090, +16)` | the file ends inside the request; `got` bytes are valid |
 | `range past end of object`, `got=0` | `/data/a.bin: object ended at byte 5000 while reading [5000, +16)` | the request starts at or past the end (the byte reported is the request start) |
 | `range past end of object` | `/data/a.bin: range [40, +16) leaves the locator window` | offsets are relative to the `/vsisubfile/` window and must stay inside it |
-| `unsupported virtual filesystem` | `/data/a.bin: ETag preconditions are not available for local files` | drop `if_match` for local paths |
+| `unsupported operation` | `/data/a.bin: ETag preconditions are not available for local files` | drop `if_match` for local paths |
 | `file error` | `/data/a.bin.missing: No such file or directory` | path, permissions, or a relative path resolved from another working directory |
 
 ## 6. Read failures: HTTP and cloud

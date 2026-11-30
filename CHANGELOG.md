@@ -22,6 +22,9 @@ Notable user-visible changes are recorded here.
 - Hugging Face owner and repository names follow the Hub's naming rules.
 - Responses other than 200 and 206 to a range request fail with `KARU_ERR_HTTP`.
   HTTP 501 and 505 are no longer retried.
+- C++ runtime and system errors map to `KARU_ERR_IO`, or `KARU_ERR_NOMEM` when no thread
+  can be started, instead of `KARU_ERR_INVALID`. `KARU_ERR_UNSUPPORTED` now reads
+  "unsupported operation".
 - Credential errors name the source and quote the server's error code and description.
   A failing `credential_process` reports the first line of its stderr. URLs in quoted
   text are redacted.
