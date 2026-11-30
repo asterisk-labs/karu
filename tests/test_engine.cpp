@@ -752,6 +752,12 @@ void test_cpp_facade() {
         if (merged) {
             for (auto event = merged->next(); event && event->state != karu::BatchState::end;
                  event = merged->next()) {
+                EQ(event->status, KARU_OK);
+            }
+            for (const karu::Read& read : touching) {
+                const auto expected = client->read(*object, read.offset, read.destination.size());
+                OK(expected.has_value() && std::memcmp(read.destination.data(), expected->data(),
+                                                       read.destination.size()) == 0);
             }
             auto stats = merged->stats();
             OK(stats.has_value());
@@ -763,6 +769,45 @@ void test_cpp_facade() {
                 EQ(stats->retries, 0u);
                 EQ(stats->new_connections, 0u);
             }
+        }
+    }
+    // In a coalesced local read, only the range past the end fails.
+    {
+        const std::uint64_t size = std::filesystem::file_size(fixture_path);
+        std::array<std::byte, 10> inside{};
+        std::array<std::byte, 20> crossing{};
+        int inside_tag = 0;
+        int crossing_tag = 0;
+        const std::array<karu::Read, 2> near_end{
+            {{&*object, size - 20, inside, &inside_tag, {}},
+             {&*object, size - 10, crossing, &crossing_tag, {}}}};
+        auto merged = client->submit(near_end);
+        OK(merged.has_value());
+        const auto expected = client->read(*object, size - 20, 20);
+        OK(expected.has_value());
+        int events = 0;
+        while (merged && expected) {
+            auto event = merged->next();
+            OK(event.has_value());
+            if (!event || event->state == karu::BatchState::end)
+                break;
+            ++events;
+            if (event->tag == &inside_tag) {
+                EQ(event->status, KARU_OK);
+                EQ(event->bytes_read, inside.size());
+                OK(std::memcmp(inside.data(), expected->data(), inside.size()) == 0);
+            } else {
+                OK(event->tag == &crossing_tag);
+                EQ(event->status, KARU_ERR_RANGE);
+                EQ(event->bytes_read, 10u);
+                OK(!event->message.empty());
+                OK(std::memcmp(crossing.data(), expected->data() + 10, 10) == 0);
+            }
+        }
+        EQ(events, 2);
+        if (merged) {
+            auto stats = merged->stats();
+            OK(stats.has_value() && stats->transfers == 1);
         }
     }
     auto bytes = client->read(*object, 17, 23);

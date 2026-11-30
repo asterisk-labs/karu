@@ -38,7 +38,9 @@ Notable user-visible changes are recorded here.
 - Reject `/vsisubfile/` windows whose end overflows. `karu_client_read_ends` could
   return bytes from a wrapped offset.
 - Paths that are not valid UTF-8 fail with an error on Windows instead of aborting the
-  host process.
+  host process. Worker threads report exceptions and out-of-memory errors as read
+  failures instead of terminating.
+- Fix a use after free and a hang when a batch submission runs out of memory.
 - Option names and header values are folded and trimmed in ASCII regardless of locale.
 - Read the environment and credential files under non-ASCII Windows profile paths.
 - Local reads and writes larger than 2 GiB work on macOS.
