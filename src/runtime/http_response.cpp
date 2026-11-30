@@ -19,15 +19,7 @@ std::string_view coding(std::string_view value) noexcept {
 }
 
 bool same_coding(std::string_view left, std::string_view right) noexcept {
-    // Content codings are ASCII tokens; compare them without the locale.
-    const auto fold = [](unsigned char value) {
-        return value >= 'A' && value <= 'Z' ? static_cast<unsigned char>(value + ('a' - 'A'))
-                                            : value;
-    };
-    left = coding(left);
-    right = coding(right);
-    return std::ranges::equal(left, right,
-                              [&](unsigned char a, unsigned char b) { return fold(a) == fold(b); });
+    return ascii_iequal(coding(left), coding(right));
 }
 
 std::string summarize(std::string_view body) {
@@ -35,16 +27,20 @@ std::string summarize(std::string_view body) {
     result.reserve(std::min(body.size(), kErrorSummaryLimit));
     bool pending_space = false;
     for (const char character : body) {
-        if (static_cast<unsigned char>(character) <= ' ') {
+        const auto byte = static_cast<unsigned char>(character);
+        if (byte <= ' ') {
             pending_space = true;
             continue;
         }
-        if (pending_space && !result.empty())
+        // Stop before a UTF-8 sequence that would not fit whole.
+        const std::size_t sequence = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1;
+        const std::size_t space = pending_space && !result.empty() ? 1 : 0;
+        if (result.size() + space + sequence > kErrorSummaryLimit)
+            break;
+        if (space != 0)
             result.push_back(' ');
         pending_space = false;
         result.push_back(character);
-        if (result.size() == kErrorSummaryLimit)
-            break;
     }
     return result;
 }
@@ -75,7 +71,9 @@ bool transient(CURLcode code, long status) noexcept {
     case CURLE_HTTP2_STREAM:
         return true;
     default:
-        return status == 408 || status == 425 || status == 429 || (status >= 500 && status < 600);
+        // 501 and 505 refuse the request itself, and a retry sends the same one.
+        return status == 408 || status == 425 || status == 429 ||
+               (status >= 500 && status < 600 && status != 501 && status != 505);
     }
 }
 
@@ -162,25 +160,36 @@ std::string transformation_detail(std::string_view url, const EncodingHeaders& e
                        "body is not the stored bytes");
 }
 
+std::uint64_t announced_length(const Transfer& transfer) noexcept {
+    return transfer.content_range_end - transfer.content_range_start + 1;
+}
+
+// A 206 body that ended cleanly before its Content-Range did. It is retried
+// like a connection cut short (CURLE_PARTIAL_FILE).
+bool short_partial_body(const Transfer& transfer, CURLcode code) noexcept {
+    return code == CURLE_OK && transfer.http_status == 206 && transfer.content_range_matches &&
+           transfer.received - transfer.resumed < announced_length(transfer);
+}
+
 } // namespace detail
 
 bool succeeded(const Transfer& transfer, CURLcode code) noexcept {
     const bool transport_ok = code == CURLE_OK || transfer.satisfied;
-    if (!transport_ok || transfer.http_status < 200 || transfer.http_status >= 300)
+    // Only 200 and 206 carry the object's bytes at known offsets.
+    if (!transport_ok || (transfer.http_status != 200 && transfer.http_status != 206))
         return false;
     if (detail::transformed(transfer.encoding))
         return false;
-    if (transfer.http_status != 206)
+    if (transfer.http_status == 200)
         return true;
     if (!transfer.content_range_matches) {
         return false;
     }
-    return transfer.received - transfer.resumed ==
-           transfer.content_range_end - transfer.content_range_start + 1;
+    return transfer.received - transfer.resumed == detail::announced_length(transfer);
 }
 
 bool retryable(const Transfer& transfer, CURLcode code) noexcept {
-    if (detail::transient(code, transfer.http_status))
+    if (detail::transient(code, transfer.http_status) || detail::short_partial_body(transfer, code))
         return true;
     // Karu may restart on a new version, but must honor a caller's if_match.
     if (transfer.if_match.empty() &&
@@ -205,6 +214,11 @@ Failure failure(const Transfer& transfer, CURLcode code) {
     if (transfer.http_status >= 200 && transfer.http_status < 300 &&
         detail::transformed(transfer.encoding)) {
         return {KARU_ERR_HTTP, detail::transformation_detail(url, transfer.encoding)};
+    }
+    if (transfer.http_status >= 200 && transfer.http_status < 300 && transfer.http_status != 200 &&
+        transfer.http_status != 206) {
+        return {KARU_ERR_HTTP, concat(url, ": unexpected HTTP ", transfer.http_status,
+                                      " response to a range request")};
     }
     if (transfer.version_changed && !transfer.if_match.empty()) {
         return {KARU_ERR_PRECONDITION,
@@ -235,6 +249,18 @@ Failure failure(const Transfer& transfer, CURLcode code) {
         return {KARU_ERR_HTTP, concat(url, ": Content-Range [", transfer.content_range_start, ", ",
                                       transfer.content_range_end, "] does not satisfy requested [",
                                       requested_first, ", ", requested_end, "]")};
+    }
+    if (transfer.http_status == 206 && (code == CURLE_OK || transfer.satisfied)) {
+        const std::uint64_t got = transfer.received - transfer.resumed;
+        const std::uint64_t announced = detail::announced_length(transfer);
+        if (got < announced) {
+            return {KARU_ERR_NETWORK,
+                    concat(url, ": body has ", got, " bytes, Content-Range announced ", announced)};
+        }
+        if (got > announced) {
+            return {KARU_ERR_HTTP, concat(url, ": body exceeds the ", announced,
+                                          " bytes announced by Content-Range")};
+        }
     }
     if (code != CURLE_OK && transfer.http_status >= 300 && transfer.http_status < 400 &&
         transfer.http->follow_redirects) {

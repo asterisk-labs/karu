@@ -7,12 +7,12 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cstring>
 #include <ctime>
 #include <limits>
+#include <new>
 #include <optional>
 #include <random>
 #include <string_view>
@@ -55,29 +55,8 @@ std::optional<std::size_t> callback_size(std::size_t size, std::size_t count) no
     return size * count;
 }
 
-// HTTP case comparisons must not depend on the application's locale.
-constexpr unsigned char ascii_lower(unsigned char value) noexcept {
-    return value >= 'A' && value <= 'Z' ? static_cast<unsigned char>(value + ('a' - 'A')) : value;
-}
-
 bool header_name_is(std::string_view line, std::string_view name) noexcept {
-    if (line.size() < name.size())
-        return false;
-    for (std::size_t index = 0; index < name.size(); ++index) {
-        if (ascii_lower(static_cast<unsigned char>(line[index])) !=
-            ascii_lower(static_cast<unsigned char>(name[index]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool ascii_equal(std::string_view left, std::string_view right) noexcept {
-    if (left.size() != right.size())
-        return false;
-    return std::ranges::equal(left, right, [](unsigned char a, unsigned char b) {
-        return ascii_lower(a) == ascii_lower(b);
-    });
+    return ascii_iequal(line.substr(0, name.size()), name);
 }
 
 bool same_origin_redirect(std::string_view original, std::string_view location) noexcept {
@@ -111,8 +90,8 @@ bool same_origin_redirect(std::string_view original, std::string_view location) 
         CurlText target_host = part(CURLUPART_HOST, 0);
         CurlText target_port = part(CURLUPART_PORT, CURLU_DEFAULT_PORT);
         return target_scheme && target_host && target_port &&
-               ascii_equal(source_scheme.get(), target_scheme.get()) &&
-               ascii_equal(source_host.get(), target_host.get()) &&
+               ascii_iequal(source_scheme.get(), target_scheme.get()) &&
+               ascii_iequal(source_host.get(), target_host.get()) &&
                std::string_view(source_port.get()) == target_port.get();
     } catch (...) {
         // Allocation failure while validating a redirect must fail closed.
@@ -121,6 +100,8 @@ bool same_origin_redirect(std::string_view original, std::string_view location) 
 }
 
 long response_status(std::string_view line) noexcept {
+    // The reason phrase is optional, so the code may run up to the CRLF.
+    line = trim_ascii(line);
     const std::size_t first = line.find(' ');
     if (first == std::string_view::npos)
         return 0;
@@ -144,6 +125,18 @@ std::string_view header_value(std::string_view line, std::string_view name) noex
         value.remove_suffix(1);
     }
     return value;
+}
+
+// Whether a Location header would take the user's headers to another origin.
+// libcurl may follow a status line that response_status could not parse, so
+// that counts as a redirect.
+bool blocks_redirect(std::string_view line, long status, const HttpRequestOptions& http,
+                     std::string_view original_url) noexcept {
+    if (!header_name_is(line, "location:") || !http.follow_redirects ||
+        !http.same_origin_redirects_only || (status != 0 && (status < 300 || status >= 400))) {
+        return false;
+    }
+    return !same_origin_redirect(original_url, header_value(line, "location:"));
 }
 
 bool parse_u64(std::string_view text, std::uint64_t& value) noexcept {
@@ -368,50 +361,50 @@ std::size_t header_callback(char* data, std::size_t size, std::size_t count,
     auto& transfer = *static_cast<Transfer*>(userdata);
     const std::string_view line(data, *bytes);
 
-    // libcurl reports a new status line for redirects and interim responses.
-    if (line.starts_with("HTTP/")) {
-        reset_response(transfer);
-        transfer.http_status = response_status(line);
-    } else if (header_name_is(line, "location:") && transfer.http_status >= 300 &&
-               transfer.http_status < 400 && transfer.http->follow_redirects &&
-               transfer.http->same_origin_redirects_only &&
-               !same_origin_redirect(transfer.request_url, header_value(line, "location:"))) {
-        transfer.redirect_blocked = true;
+    try {
+        // libcurl reports a new status line for redirects and interim responses.
+        if (line.starts_with("HTTP/")) {
+            reset_response(transfer);
+            transfer.http_status = response_status(line);
+        } else if (blocks_redirect(line, transfer.http_status, *transfer.http,
+                                   transfer.request_url)) {
+            transfer.redirect_blocked = true;
+            return 0;
+        } else if (header_name_is(line, "content-range:")) {
+            transfer.content_range_seen = true;
+            transfer.content_range_valid =
+                parse_content_range(header_value(line, "content-range:"),
+                                    transfer.content_range_start, transfer.content_range_end,
+                                    transfer.content_range_total, transfer.content_range_has_total);
+            if (transfer.content_range_valid)
+                transfer.content_range_matches = valid_content_range(transfer);
+        } else if (header_name_is(line, "x-amz-bucket-region:")) {
+            transfer.response_region = std::string(header_value(line, "x-amz-bucket-region:"));
+        } else if (header_name_is(line, "retry-after:")) {
+            transfer.retry_after =
+                detail::retry_after_seconds(header_value(line, "retry-after:"), std::time(nullptr));
+        } else if (header_name_is(line, "etag:")) {
+            // Only a strong validator can pin a resumed range with If-Match.
+            const std::string_view value = header_value(line, "etag:");
+            if (value.size() <= 255 && is_strong_etag(value))
+                transfer.response_etag = std::string(value);
+        } else {
+            record_encoding(transfer.encoding, line);
+        }
+    } catch (const std::bad_alloc&) {
+        // Fail this transfer rather than terminate the process.
         return 0;
-    } else if (header_name_is(line, "content-range:")) {
-        transfer.content_range_seen = true;
-        transfer.content_range_valid =
-            parse_content_range(header_value(line, "content-range:"), transfer.content_range_start,
-                                transfer.content_range_end, transfer.content_range_total,
-                                transfer.content_range_has_total);
-        if (transfer.content_range_valid)
-            transfer.content_range_matches = valid_content_range(transfer);
-    } else if (header_name_is(line, "x-amz-bucket-region:")) {
-        transfer.response_region = std::string(header_value(line, "x-amz-bucket-region:"));
-    } else if (header_name_is(line, "retry-after:")) {
-        transfer.retry_after =
-            detail::retry_after_seconds(header_value(line, "retry-after:"), std::time(nullptr));
-    } else if (header_name_is(line, "etag:")) {
-        // Only a strong validator can pin a resumed range with If-Match.
-        const std::string_view value = header_value(line, "etag:");
-        if (value.size() <= 255 && is_strong_etag(value))
-            transfer.response_etag = std::string(value);
-    } else {
-        record_encoding(transfer.encoding, line);
     }
     return *bytes;
 }
 
+// add_configured_headers has already rejected names and values that could
+// split a header line.
 std::expected<Slist, std::string>
 build_headers(const std::vector<std::pair<std::string, std::string>>& values,
               std::string_view range) {
     Slist headers;
-    auto append = [&](std::string_view name,
-                      std::string_view value) -> std::expected<void, std::string> {
-        if (name.empty() || name.find_first_of(":\r\n") != std::string_view::npos ||
-            value.find_first_of("\r\n") != std::string_view::npos) {
-            return std::unexpected("invalid HTTP header name or value");
-        }
+    auto append = [&](std::string_view name, std::string_view value) {
         std::string line;
         line.reserve(name.size() + value.size() + 2);
         line.append(name);
@@ -419,17 +412,17 @@ build_headers(const std::vector<std::pair<std::string, std::string>>& values,
         line.append(value);
         curl_slist* appended = curl_slist_append(headers.get(), line.c_str());
         if (appended == nullptr)
-            return std::unexpected("out of memory building HTTP headers");
+            return false;
         static_cast<void>(headers.release());
         headers.reset(appended);
-        return {};
+        return true;
     };
     for (const auto& [name, value] : values) {
-        if (auto added = append(name, value); !added)
-            return std::unexpected(added.error());
+        if (!append(name, value))
+            return std::unexpected("out of memory building HTTP headers");
     }
-    if (auto added = append("Range", range); !added)
-        return std::unexpected(added.error());
+    if (!append("Range", range))
+        return std::unexpected("out of memory building HTTP headers");
     return headers;
 }
 
@@ -522,8 +515,7 @@ struct ProbeState {
     std::span<std::byte> destination{};
     std::string_view if_match;
     std::uint64_t fallback_limit = 0;
-    bool follow_redirects = true;
-    bool same_origin_redirects_only = false;
+    const HttpRequestOptions* http = nullptr;
     std::string_view original_url;
     RangeStats* stats = nullptr;
 
@@ -646,7 +638,7 @@ std::size_t probe_body_callback(char* data, std::size_t size, std::size_t count,
     auto& state = *static_cast<ProbeState*>(userdata);
     long status = 0;
     curl_easy_getinfo(state.easy, CURLINFO_RESPONSE_CODE, &status);
-    if (status >= 300 && status < 400 && state.follow_redirects)
+    if (status >= 300 && status < 400 && state.http->follow_redirects)
         return *bytes;
     if (status >= 300) {
         capture_error_body(state.error_body, state.error_body_size, data, *bytes);
@@ -697,48 +689,50 @@ std::size_t probe_header_callback(char* data, std::size_t size, std::size_t coun
     auto& state = *static_cast<ProbeState*>(userdata);
     const std::string_view line(data, *bytes);
 
-    if (line.starts_with("HTTP/")) {
-        reset_response(state);
-        state.http_status = response_status(line);
-    } else if (header_name_is(line, "location:") && state.http_status >= 300 &&
-               state.http_status < 400 && state.follow_redirects &&
-               state.same_origin_redirects_only &&
-               !same_origin_redirect(state.original_url, header_value(line, "location:"))) {
-        state.redirect_blocked = true;
+    try {
+        if (line.starts_with("HTTP/")) {
+            reset_response(state);
+            state.http_status = response_status(line);
+        } else if (blocks_redirect(line, state.http_status, *state.http, state.original_url)) {
+            state.redirect_blocked = true;
+            return 0;
+        } else if (header_name_is(line, "content-range:")) {
+            const std::string_view value = header_value(line, "content-range:");
+            std::uint64_t parsed_total = 0;
+            bool parsed_have_total = false;
+            state.content_range_valid =
+                parse_content_range(value, state.range_first, state.range_last, parsed_total,
+                                    parsed_have_total) &&
+                parsed_have_total;
+            if (state.content_range_valid) {
+                state.total = parsed_total;
+                state.have_total = true;
+                state.content_range_answers =
+                    answers(state.range, state.range_first, state.range_last, parsed_total);
+                return *bytes;
+            }
+            std::uint64_t unsatisfied_total = 0;
+            state.unsatisfied_content_range_valid =
+                parse_unsatisfied_content_range(value, unsatisfied_total);
+            if (state.unsatisfied_content_range_valid) {
+                state.total = unsatisfied_total;
+                state.have_total = true;
+            }
+        } else if (header_name_is(line, "x-amz-bucket-region:")) {
+            state.response_region = std::string(header_value(line, "x-amz-bucket-region:"));
+        } else if (header_name_is(line, "retry-after:")) {
+            state.retry_after =
+                detail::retry_after_seconds(header_value(line, "retry-after:"), std::time(nullptr));
+        } else if (header_name_is(line, "etag:")) {
+            // A weak validator cannot be used with If-Match, so it is not reported.
+            const std::string_view value = header_value(line, "etag:");
+            if (value.size() <= 255 && is_strong_etag(value))
+                state.etag = std::string(value);
+        } else {
+            record_encoding(state.encoding, line);
+        }
+    } catch (const std::bad_alloc&) {
         return 0;
-    } else if (header_name_is(line, "content-range:")) {
-        const std::string_view value = header_value(line, "content-range:");
-        std::uint64_t parsed_total = 0;
-        bool parsed_have_total = false;
-        state.content_range_valid = parse_content_range(value, state.range_first, state.range_last,
-                                                        parsed_total, parsed_have_total) &&
-                                    parsed_have_total;
-        if (state.content_range_valid) {
-            state.total = parsed_total;
-            state.have_total = true;
-            state.content_range_answers =
-                answers(state.range, state.range_first, state.range_last, parsed_total);
-            return *bytes;
-        }
-        std::uint64_t unsatisfied_total = 0;
-        state.unsatisfied_content_range_valid =
-            parse_unsatisfied_content_range(value, unsatisfied_total);
-        if (state.unsatisfied_content_range_valid) {
-            state.total = unsatisfied_total;
-            state.have_total = true;
-        }
-    } else if (header_name_is(line, "x-amz-bucket-region:")) {
-        state.response_region = std::string(header_value(line, "x-amz-bucket-region:"));
-    } else if (header_name_is(line, "retry-after:")) {
-        state.retry_after =
-            detail::retry_after_seconds(header_value(line, "retry-after:"), std::time(nullptr));
-    } else if (header_name_is(line, "etag:")) {
-        // A weak validator cannot be used with If-Match, so it is not reported.
-        const std::string_view value = header_value(line, "etag:");
-        if (value.size() <= 255 && is_strong_etag(value))
-            state.etag = std::string(value);
-    } else {
-        record_encoding(state.encoding, line);
     }
     return *bytes;
 }
@@ -951,8 +945,7 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
                            .destination = destination,
                            .if_match = if_match,
                            .fallback_limit = options.range_fallback_limit,
-                           .follow_redirects = request->http.follow_redirects,
-                           .same_origin_redirects_only = request->http.same_origin_redirects_only,
+                           .http = &request->http,
                            .original_url = request->url,
                            .stats = &stats};
         error_buffer[0] = '\0';

@@ -18,12 +18,17 @@ Notable user-visible changes are recorded here.
   `KARU_ERR_CONFIG`. Azure account names and endpoint suffixes are checked before they
   become the host.
 - Hugging Face owner and repository names follow the Hub's naming rules.
+- Responses other than 200 and 206 to a range request fail with `KARU_ERR_HTTP`.
+  HTTP 501 and 505 are no longer retried.
 
 ### Fixed
 
+- Block cross-origin redirects whose status line has no reason phrase when
+  `KARU_HTTP_HEADERS` is set.
 - Reject `/vsisubfile/` windows whose end overflows. `karu_client_read_ends` could
   return bytes from a wrapped offset.
 - Option names and header values are folded and trimmed in ASCII regardless of locale.
+- A 206 body shorter than its `Content-Range` is retried and explained.
 
 ## [0.5.1] - 2026-11-29
 

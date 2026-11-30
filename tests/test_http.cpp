@@ -48,6 +48,37 @@ karu_status fetch(karu_client* client, const std::string& uri, std::uint64_t off
     return status;
 }
 
+struct CountedRead {
+    karu_status status = KARU_OK;
+    std::string detail;
+    karu_batch_stats stats = KARU_BATCH_STATS_INIT;
+};
+
+// Read one range through a batch, keeping its counters.
+CountedRead fetch_counted(karu_client* client, const std::string& uri, std::uint64_t offset,
+                          std::span<unsigned char> destination) {
+    CountedRead read;
+    karu_locator* locator = nullptr;
+    read.status = karu_resolve(uri.c_str(), &locator);
+    if (read.status != KARU_OK)
+        return read;
+    const karu_req request{locator, offset, destination.size(), destination.data(),
+                           nullptr, nullptr};
+    karu_batch* batch = nullptr;
+    read.status = karu_client_submit(client, &request, 1, &batch);
+    if (read.status == KARU_OK) {
+        karu_done done{};
+        read.status = karu_batch_next(batch, &done, -1);
+        if (read.status == KARU_OK)
+            read.status = done.status;
+        read.detail = karu_last_error();
+        check(karu_batch_get_stats(batch, &read.stats) == KARU_OK, "read counted batch stats");
+        karu_batch_free(batch);
+    }
+    karu_locator_free(locator);
+    return read;
+}
+
 void check_bytes(std::span<const unsigned char> bytes, std::size_t offset, const char* message) {
     for (std::size_t index = 0; index < bytes.size(); ++index) {
         if (bytes[index] != expected_byte(offset + index)) {
@@ -348,6 +379,17 @@ int main(int argc, char** argv) {
           "colon in same-origin relative size redirect");
     karu_locator_free(relative_colon_size);
 
+    check(fetch(custom_header_client, base + "/redirect-no-reason", 21, small) == KARU_ERR_HTTP &&
+              std::strstr(karu_last_error(), "cross-origin redirect") != nullptr,
+          "custom header blocks a redirect without a reason phrase");
+    karu_locator* no_reason_size = nullptr;
+    check(karu_resolve((base + "/redirect-no-reason").c_str(), &no_reason_size) == KARU_OK,
+          "resolve redirect without a reason phrase");
+    check(karu_client_size(custom_header_client, no_reason_size, &size) == KARU_ERR_HTTP &&
+              std::strstr(karu_last_error(), "cross-origin redirect") != nullptr,
+          "custom header blocks a size redirect without a reason phrase");
+    karu_locator_free(no_reason_size);
+
     std::array<unsigned char, 1> leak_status{};
     check(fetch(custom_header_client, base + "/redirect-leak-status", 0, leak_status) == KARU_OK,
           "read redirect leak status");
@@ -418,8 +460,16 @@ int main(int argc, char** argv) {
     karu_client_free(timeout_client);
     karu_config_free(timeout_config);
 
-    check(fetch(client, base + "/missing", 0, small) == KARU_ERR_NOT_FOUND, "404 mapping");
-    check(fetch(client, base + "/unauthorized", 0, small) == KARU_ERR_AUTH, "401 mapping");
+    const CountedRead missing = fetch_counted(client, base + "/missing", 0, small);
+    check(missing.status == KARU_ERR_NOT_FOUND && missing.stats.retries == 0, "404 mapping");
+    const CountedRead unauthorized = fetch_counted(client, base + "/unauthorized", 0, small);
+    check(unauthorized.status == KARU_ERR_AUTH && unauthorized.stats.retries == 0, "401 mapping");
+    const CountedRead not_implemented = fetch_counted(client, base + "/not-implemented", 0, small);
+    check(not_implemented.status == KARU_ERR_HTTP && not_implemented.stats.retries == 0,
+          "501 is not retried");
+    check(fetch(client, base + "/utf8-error", 0, small) == KARU_ERR_NOT_FOUND &&
+              std::string_view(karu_last_error()).ends_with("\xc3\xa9"),
+          "error summary is cut between UTF-8 sequences");
     check(fetch(client, base + "/precondition", 0, small, "\"wrong\"") == KARU_ERR_PRECONDITION,
           "412 mapping");
     check(fetch(client, base + "/precondition", 0, small, "\"v1\"") == KARU_OK, "matching ETag");
@@ -687,6 +737,22 @@ int main(int argc, char** argv) {
     check(bad_end_detail.find("Content-Range [10, 26] does not satisfy requested [10, 25]") !=
               std::string::npos,
           "Content-Range end mismatch is precise");
+
+    for (const char* path : {"/non-authoritative", "/no-content"}) {
+        check(fetch(client, base + path, 100, small) == KARU_ERR_HTTP &&
+                  std::strstr(karu_last_error(), "response to a range request") != nullptr,
+              "only 200 and 206 answer a range read");
+    }
+    const CountedRead short_body = fetch_counted(client, base + "/short-chunked", 127, range);
+    check(short_body.status == KARU_ERR_NETWORK && short_body.stats.retries == 1 &&
+              short_body.detail.find("body has 166 bytes, Content-Range announced 333") !=
+                  std::string::npos,
+          "a 206 body shorter than its Content-Range is retried");
+    const CountedRead long_body = fetch_counted(client, base + "/long-chunked", 4090, clipped);
+    check(long_body.status == KARU_ERR_HTTP && long_body.stats.retries == 0 &&
+              long_body.detail.find("body exceeds the 6 bytes announced by Content-Range") !=
+                  std::string::npos,
+          "a 206 body longer than its Content-Range");
 
     check(fetch(client, base + "/missing?token=do-not-log", 0, small) == KARU_ERR_NOT_FOUND,
           "query-bearing 404 mapping");

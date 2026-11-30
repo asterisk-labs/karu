@@ -279,6 +279,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/unauthorized":
             self.reply(401, b"unauthorized")
             return
+        if path == "/not-implemented":
+            self.reply(501, b"not implemented")
+            return
+        if path == "/utf8-error":
+            # 'x' puts the 200-byte summary limit inside a two-byte sequence.
+            self.reply(404, b"x" + b"\xc3\xa9" * 150)
+            return
         if path == "/user-agent" and not self.headers.get("User-Agent", "").startswith("karu/"):
             self.reply(400, b"missing karu user agent")
             return
@@ -333,6 +340,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.reply(
                 302,
                 Location=f"http://127.0.0.1:{Handler.redirect_target_port}/object",
+            )
+            return
+        if path == "/redirect-no-reason":
+            # send_response always writes a reason phrase, which HTTP/1.1 makes optional.
+            location = f"http://127.0.0.1:{Handler.redirect_target_port}/object"
+            self.wfile.write(
+                b"HTTP/1.1 302\r\n"
+                + f"Location: {location}\r\n".encode("ascii")
+                + b"Content-Length: 0\r\n\r\n"
             )
             return
         if path == "/redirect-same-origin-header":
@@ -442,6 +458,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/no-content":
             self.reply(204)
             return
+        if path == "/non-authoritative":
+            self.reply(203, DATA)
+            return
         if path == "/unknown-size":
             self.reply(206, DATA[:1], Content_Range="bytes 0-0/*")
             return
@@ -530,7 +549,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
             self.close_connection = True
             return
-        if path == "/chunked":
+        if path in ("/chunked", "/short-chunked", "/long-chunked"):
+            # Without Content-Length, only Content-Range tells how long the body should be.
+            if path == "/short-chunked":
+                body = body[: len(body) // 2]
+            elif path == "/long-chunked":
+                body += b"\x00" * 4
             self.send_response(206)
             self.send_header("Content-Range", f"bytes {first}-{last}/{len(DATA)}")
             self.send_header("Transfer-Encoding", "chunked")

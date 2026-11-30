@@ -297,6 +297,8 @@ void transient_classification() {
     OK(!transient(CURLE_OK, 404));
     OK(!transient(CURLE_OK, 412));
     OK(!transient(CURLE_OK, 416));
+    OK(!transient(CURLE_OK, 501));
+    OK(!transient(CURLE_OK, 505));
     OK(!transient(CURLE_OK, 600));
     OK(!transient(CURLE_UNSUPPORTED_PROTOCOL, 0));
     OK(!transient(CURLE_WRITE_ERROR, 206));
