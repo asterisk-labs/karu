@@ -193,20 +193,20 @@ karu_status counting_custom_credentials(void* data, karu_credentials_kind, const
 template <typename Resolve, typename Invalidate>
 void fail_together(Resolve resolve, Invalidate invalidate, std::uint64_t signed_with) {
     std::latch start(1);
-    std::array<std::thread, 8> failures;
+    std::array<std::thread, 8> threads;
     std::array<std::uint64_t, 8> retried{};
     std::array<bool, 8> resolved{};
-    for (std::size_t index = 0; index < failures.size(); ++index) {
-        failures[index] = std::thread([&, index] {
+    for (std::size_t index = 0; index < threads.size(); ++index) {
+        threads[index] = std::thread([&, index] {
             start.wait();
             invalidate(signed_with);
             resolved[index] = resolve(&retried[index]).has_value();
         });
     }
     start.count_down();
-    for (std::thread& failure : failures)
-        failure.join();
-    for (std::size_t index = 0; index < failures.size(); ++index) {
+    for (std::thread& thread : threads)
+        thread.join();
+    for (std::size_t index = 0; index < threads.size(); ++index) {
         OK(resolved[index]);
         OK(retried[index] != 0 && retried[index] != signed_with);
     }
