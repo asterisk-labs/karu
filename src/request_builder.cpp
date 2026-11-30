@@ -67,12 +67,14 @@ RequestBuilder::resolve_credentials(const Locator& locator) {
     if (no_sign)
         return ResolvedCredentials{};
 
-    auto loaded = custom_provider ? credentials_.custom(config_, provider->credentials_kind,
-                                                        object.canonical_uri)
-                                  : credentials_.native(config_, *provider, object.canonical_uri);
+    std::uint64_t generation = 0;
+    auto loaded = custom_provider
+                      ? credentials_.custom(config_, provider->credentials_kind,
+                                            object.canonical_uri, &generation)
+                      : credentials_.native(config_, *provider, object.canonical_uri, &generation);
     if (!loaded)
         return std::unexpected(loaded.error());
-    return ResolvedCredentials{std::move(*loaded)};
+    return ResolvedCredentials{std::move(*loaded), generation};
 }
 
 std::expected<PreparedRequest, RequestError>
@@ -135,6 +137,7 @@ RequestBuilder::materialize_range(const Locator& locator, const ResolvedCredenti
         return std::unexpected(headers.error());
     }
     prepared->range = std::move(range);
+    prepared->credential_generation = credentials.generation;
     apply_http_options(config_, *prepared);
     return prepared;
 }
@@ -159,12 +162,12 @@ void RequestBuilder::remember_region(const Locator& locator, std::string_view re
     regions_.insert_or_assign(std::move(key), std::string(region));
 }
 
-void RequestBuilder::invalidate_credentials(const Locator& locator) {
+void RequestBuilder::invalidate_credentials(const Locator& locator, std::uint64_t generation) {
     const backends::CloudProvider* provider = backends::cloud_provider(locator.resolved.backend);
     if (provider == nullptr)
         return;
     const bool custom = config_.provider(provider->credentials_kind) != nullptr;
-    credentials_.invalidate(config_, *provider, locator.resolved.canonical_uri, custom);
+    credentials_.invalidate(config_, *provider, locator.resolved.canonical_uri, custom, generation);
 }
 
 } // namespace karu

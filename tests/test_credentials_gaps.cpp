@@ -2,13 +2,21 @@
 // needs a response shape or a helper behaviour that only the fixture can
 // produce, plus the null-argument contract of the C accessors.
 #include "backends/aws_profile.hpp"
+#include "backends/contract.hpp"
 #include "backends/credentials.hpp"
 #include "backends/s3_credentials.hpp"
+#include "credential_cache.hpp"
 #include "credential_support.hpp"
 #include "karu/karu.h"
 #include "test_support.hpp"
 
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <latch>
 #include <string>
+#include <thread>
 
 namespace karu::test {
 namespace {
@@ -136,6 +144,168 @@ void ini_section_without_close() {
     }
 }
 
+std::atomic<int> g_native_loads{0};
+
+std::expected<ProviderCredentials, RequestError> counting_native_credentials(const ConfigSnapshot&,
+                                                                             std::string_view) {
+    const int load = g_native_loads.fetch_add(1, std::memory_order_relaxed) + 1;
+    // Long enough for the failing siblings to arrive while the reload runs.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    ProviderCredentials result;
+    result.bearer_token = "native-" + std::to_string(load);
+    return result;
+}
+
+backends::CloudProvider counting_native_provider() {
+    static constexpr std::array<std::string_view, 0> no_options{};
+    return {Backend::Gcs,
+            KARU_CREDENTIALS_GCS,
+            "GCS_NO_SIGN_REQUEST",
+            false,
+            no_options,
+            counting_native_credentials,
+            [](const backends::RequestContext&) {
+                return std::expected<PreparedRequest, RequestError>{
+                    PreparedRequest{"https://example.test", {}}};
+            }};
+}
+
+struct CustomLoads {
+    std::atomic<int> calls{0};
+    std::atomic<std::int64_t> expires_at{0};
+    bool per_object = false;
+};
+
+karu_status counting_custom_credentials(void* data, karu_credentials_kind, const char* path,
+                                        karu_credentials* out) {
+    auto& state = *static_cast<CustomLoads*>(data);
+    state.calls.fetch_add(1, std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(state.per_object ? 0 : 20));
+    *out = karu_credentials{};
+    out->bearer_token = "custom";
+    out->cache_prefix = state.per_object ? path : "/vsigs/bucket";
+    out->expires_at = state.expires_at.load(std::memory_order_relaxed);
+    return KARU_OK;
+}
+
+// Every range in flight was signed with the same generation and fails at
+// once. Each failure invalidates that generation and resolves again.
+template <typename Resolve, typename Invalidate>
+void fail_together(Resolve resolve, Invalidate invalidate, std::uint64_t signed_with) {
+    std::latch start(1);
+    std::array<std::thread, 8> failures;
+    std::array<std::uint64_t, 8> retried{};
+    std::array<bool, 8> resolved{};
+    for (std::size_t index = 0; index < failures.size(); ++index) {
+        failures[index] = std::thread([&, index] {
+            start.wait();
+            invalidate(signed_with);
+            resolved[index] = resolve(&retried[index]).has_value();
+        });
+    }
+    start.count_down();
+    for (std::thread& failure : failures)
+        failure.join();
+    for (std::size_t index = 0; index < failures.size(); ++index) {
+        OK(resolved[index]);
+        OK(retried[index] != 0 && retried[index] != signed_with);
+    }
+}
+
+void credential_cache_generations() {
+    SECTION("credential cache invalidation by generation");
+    constexpr std::string_view path = "/vsigs/bucket/key";
+    const ConfigSnapshot bare = must_freeze(ConfigBuilder(false));
+    const backends::CloudProvider native_provider = counting_native_provider();
+
+    g_native_loads.store(0, std::memory_order_relaxed);
+    CredentialCache native_cache([] { return 1'000; });
+    const auto resolve_native = [&](std::uint64_t* generation) {
+        return native_cache.native(bare, native_provider, path, generation);
+    };
+    std::uint64_t native_signed = 0;
+    OK(resolve_native(&native_signed).has_value());
+    OK(native_signed != 0);
+    fail_together(
+        resolve_native,
+        [&](std::uint64_t generation) {
+            native_cache.invalidate(bare, native_provider, path, false, generation);
+        },
+        native_signed);
+    EQ(g_native_loads.load(std::memory_order_relaxed), 2);
+
+    // A failure signed with the reloaded generation drops it, and so does one
+    // whose generation is unknown.
+    std::uint64_t reloaded = 0;
+    OK(resolve_native(&reloaded).has_value());
+    native_cache.invalidate(bare, native_provider, path, false, reloaded);
+    OK(resolve_native(nullptr).has_value());
+    EQ(g_native_loads.load(std::memory_order_relaxed), 3);
+    native_cache.invalidate(bare, native_provider, path, false);
+    OK(resolve_native(nullptr).has_value());
+    EQ(g_native_loads.load(std::memory_order_relaxed), 4);
+
+    CustomLoads custom;
+    custom.expires_at.store(5'000, std::memory_order_relaxed);
+    ConfigBuilder custom_builder(false);
+    OK(custom_builder.set_provider(KARU_CREDENTIALS_GCS, counting_custom_credentials, &custom,
+                                   nullptr));
+    const ConfigSnapshot custom_config = must_freeze(custom_builder);
+    CredentialCache custom_cache([] { return 1'000; });
+    const auto resolve_custom = [&](std::uint64_t* generation) {
+        return custom_cache.custom(custom_config, KARU_CREDENTIALS_GCS, path, generation);
+    };
+    std::uint64_t custom_signed = 0;
+    OK(resolve_custom(&custom_signed).has_value());
+    OK(custom_signed != 0);
+    fail_together(
+        resolve_custom,
+        [&](std::uint64_t generation) {
+            custom_cache.invalidate(custom_config, backends::gcs_provider(), path, true,
+                                    generation);
+        },
+        custom_signed);
+    EQ(custom.calls.load(std::memory_order_relaxed), 2);
+}
+
+void credential_cache_bound() {
+    SECTION("credential cache bound");
+    // A provider that scopes every object to itself must not grow the cache,
+    // or the lookup that scans it, without bound.
+    CustomLoads state;
+    state.per_object = true;
+    ConfigBuilder builder(false);
+    OK(builder.set_provider(KARU_CREDENTIALS_GCS, counting_custom_credentials, &state, nullptr));
+    const ConfigSnapshot config = must_freeze(builder);
+    std::int64_t now = 1'000;
+    CredentialCache cache([&] { return now; });
+    const auto object = [](int index) { return "/vsigs/bucket/object-" + std::to_string(index); };
+    const auto resolve = [&](int index) {
+        OK(cache.custom(config, KARU_CREDENTIALS_GCS, object(index)).has_value());
+    };
+
+    // Expired entries are pruned before they count towards the bound, so a
+    // second generation of objects fits beside the first.
+    state.expires_at.store(now + 100, std::memory_order_relaxed);
+    for (int index = 0; index < 1000; ++index)
+        resolve(index);
+    now += 200;
+    state.expires_at.store(now + 3600, std::memory_order_relaxed);
+    for (int index = 1000; index < 2000; ++index)
+        resolve(index);
+    resolve(1000);
+    EQ(state.calls.load(std::memory_order_relaxed), 2000);
+
+    // Live entries past the bound are dropped rather than kept.
+    for (int index = 2000; index < 3100; ++index)
+        resolve(index);
+    const int filled = state.calls.load(std::memory_order_relaxed);
+    resolve(3099);
+    EQ(state.calls.load(std::memory_order_relaxed), filled);
+    resolve(1000);
+    EQ(state.calls.load(std::memory_order_relaxed), filled + 1);
+}
+
 } // namespace
 
 void test_credential_gaps() {
@@ -147,6 +317,8 @@ void test_credential_gaps() {
     unterminated_sts_element();
     credential_process_without_access_key();
     ini_section_without_close();
+    credential_cache_generations();
+    credential_cache_bound();
 }
 
 } // namespace karu::test

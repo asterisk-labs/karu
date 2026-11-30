@@ -40,6 +40,8 @@ Notable user-visible changes are recorded here.
 - Read the environment and credential files under non-ASCII Windows profile paths.
 - Local reads and writes larger than 2 GiB work on macOS.
 - A 206 body shorter than its `Content-Range` is retried and explained.
+- A burst of authentication failures triggers one credential reload instead of one per
+  request. The custom credential cache is pruned and bounded.
 - Clamp token lifetimes from credential servers, read `external_account` files by
   top-level key, and treat an unparsable STS or GCS expiration as an error.
 - On Windows, files Karu opens are no longer inherited by child processes, and a

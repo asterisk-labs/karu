@@ -987,7 +987,7 @@ std::expected<RangeReply, Failure> get_range(const Locator& locator, CURL* easy,
 
         if (!credentials_retried &&
             detail::credentials_expired(locator.resolved.backend, http_status, error_body)) {
-            request_builder.invalidate_credentials(locator);
+            request_builder.invalidate_credentials(locator, request->credential_generation);
             credentials_retried = true;
             ++stats.credential_refreshes;
             continue;

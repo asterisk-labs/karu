@@ -42,7 +42,8 @@ class RequestBuilder {
     prepare_suffix(const Locator& locator, std::uint64_t length, std::string_view region_hint = {},
                    std::string_view if_match = {});
 
-    void invalidate_credentials(const Locator& locator);
+    // generation is the one the rejected request was signed with.
+    void invalidate_credentials(const Locator& locator, std::uint64_t generation);
 
     // Cache S3 regions by endpoint and bucket for this client.
     [[nodiscard]] std::string known_region(const Locator& locator);

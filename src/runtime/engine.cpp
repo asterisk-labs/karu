@@ -775,7 +775,8 @@ void Engine::io_loop(IoLoop& loop) {
                 transport::detail::credentials_expired(*transfer)) {
                 // Authentication failures get one fresh lookup outside the
                 // ordinary retry budget.
-                request_builder_.invalidate_credentials(*transfer->locator);
+                request_builder_.invalidate_credentials(*transfer->locator,
+                                                        transfer->credentials.generation);
                 transfer->batch->counters.add(transfer->batch->counters.credential_refreshes, 1);
                 transfer->credentials_retried = true;
                 transfer->credentials = {};
