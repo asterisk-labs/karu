@@ -209,8 +209,11 @@ int main() {
             bytes[index] = static_cast<char>(expected_byte(index));
         std::ofstream(path, std::ios::binary).write(bytes.data(), kFileSize);
     }
+    // Karu reads local paths as UTF-8; path.string() is the ANSI code page on Windows.
+    const std::u8string utf8 = path.u8string();
+    const std::string uri(utf8.begin(), utf8.end());
     karu_locator* locator = nullptr;
-    if (karu_resolve(path.string().c_str(), &locator) != KARU_OK) {
+    if (karu_resolve(uri.c_str(), &locator) != KARU_OK) {
         std::fprintf(stderr, "FAIL: resolve (%s)\n", karu_last_error());
         return 1;
     }
