@@ -1,0 +1,8 @@
+[default]
+region = us-east-1
+
+[profile dev]
+role_arn = arn:aws:iam::123456789012:role/dev
+source_profile = default
+; comment
+credential_process = /usr/bin/helper --json

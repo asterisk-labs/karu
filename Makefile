@@ -15,6 +15,9 @@ ASAN_BUILD     ?= build-asan
 TSAN_BUILD     ?= build-tsan
 COVERAGE_BUILD ?= build-coverage
 BENCHMARK_BUILD ?= build-benchmarks
+FUZZ_BUILD     ?= build-fuzz
+FUZZ_TIME      ?= 60
+FUZZERS        := resolve http_response credential_response ini
 PACKAGE_BUILD  ?= $(BUILD)/package-test
 
 SYSTEM_NAME := $(shell uname -s 2>/dev/null)
@@ -35,12 +38,12 @@ CHANGED_SOURCES := $(shell \
 .DEFAULT_GOAL := all
 
 .PHONY: help all configure build test debug release install package-test \
-	test-asan test-tsan coverage benchmark check format format-check clean
+	test-asan test-tsan coverage benchmark fuzz check format format-check clean
 
 help: ## Show the available targets and configuration variables
 	@awk 'BEGIN {FS = ":.*## "; print "Karu development targets:\n"} \
 		/^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2} \
-		END {print "\nVariables: BUILD, BUILD_TYPE, JOBS, WERROR, PREFIX, CMAKE_FLAGS"}' \
+		END {print "\nVariables: BUILD, BUILD_TYPE, JOBS, WERROR, PREFIX, CMAKE_FLAGS, FUZZ_TIME"}' \
 		$(MAKEFILE_LIST)
 
 all: build ## Configure and build Karu
@@ -116,6 +119,19 @@ benchmark: ## Run the coalescing planner benchmark
 		--target karu_coalescing_benchmark $(PARALLEL)
 	"$(BENCHMARK_BUILD)/benchmarks/karu_coalescing_benchmark"
 
+fuzz: ## Build the libFuzzer targets with Clang and run each for FUZZ_TIME seconds
+	$(CMAKE) -S . -B "$(FUZZ_BUILD)" \
+		-DCMAKE_BUILD_TYPE=RelWithDebInfo \
+		-DKARU_FUZZ=ON \
+		-DKARU_WERROR="$(WERROR)" $(CMAKE_FLAGS)
+	$(CMAKE) --build "$(FUZZ_BUILD)" $(PARALLEL)
+	@set -e; for name in $(FUZZERS); do \
+		mkdir -p "$(FUZZ_BUILD)/corpus/$$name"; \
+		"$(FUZZ_BUILD)/tests/fuzz/karu_fuzz_$$name" -max_total_time=$(FUZZ_TIME) \
+			-artifact_prefix="$(FUZZ_BUILD)/$$name-" \
+			"$(FUZZ_BUILD)/corpus/$$name" "tests/fuzz/corpus/$$name"; \
+	done
+
 check: ## Run the complete local validation suite
 	$(MAKE) test
 	$(MAKE) package-test
@@ -134,4 +150,4 @@ format-check: ## Verify formatting of changed C and C++ sources
 
 clean: ## Remove only Makefile-managed build directories
 	$(CMAKE) -E rm -rf build build-debug build-release build-asan build-tsan build-coverage \
-		build-benchmarks
+		build-benchmarks build-fuzz

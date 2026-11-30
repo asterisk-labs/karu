@@ -77,14 +77,16 @@ ctest --test-dir build -R karu_http --output-on-failure              # one suite
 | `make test-tsan` | Debug build with `KARU_SANITIZE=thread` in `build-tsan` |
 | `make coverage` | GCC `--coverage` build in `build-coverage`, `gcovr` reports for `src/` |
 | `make benchmark` | build and run `karu_coalescing_benchmark` in `build-benchmarks` |
+| `make fuzz` | Clang build with `KARU_FUZZ` in `build-fuzz`, runs each `tests/fuzz` target for `FUZZ_TIME` (60) seconds |
 | `make check` | `test`, `package-test`, `test-asan`, `test-tsan` |
 | `make format`, `make format-check` | clang-format on changed or untracked C and C++ files only |
 | `make clean` | remove the Makefile's build directories |
 
 Variables: `BUILD`, `BUILD_TYPE` (Release), `JOBS`, `WERROR` (ON), `PREFIX`, `CMAKE_FLAGS`.
 CMake options: `KARU_BUILD_TESTS`, `KARU_BUILD_BENCHMARKS`, `KARU_WERROR`,
-`KARU_COVERAGE` (GCC only), `KARU_SANITIZE` (ignored with MSVC). Tests and benchmarks are
-off by default for consumers.
+`KARU_COVERAGE` (GCC only), `KARU_SANITIZE` (ignored with MSVC), `KARU_FUZZ` (Clang
+with libFuzzer; on macOS use Homebrew LLVM). Tests, benchmarks and fuzzers are off by
+default for consumers.
 
 ## 3. Test suites
 
@@ -243,6 +245,7 @@ tests/emulators/down.sh
 - The Linux GCC job also starts the emulators with `KARU_TEST_REQUIRE_ALL_EMULATORS=1`
   and runs `karu_emulators`, printing emulator logs on failure.
 - Sanitizers: Debug builds with ASan plus UBSan and with TSan on Linux.
+- Fuzz: `make fuzz` with Clang 19 on Linux, 60 seconds per target.
 - Coverage: `make coverage`, uploaded to Codecov from `main`.
 
 `release.yml`, on `v*` tags:

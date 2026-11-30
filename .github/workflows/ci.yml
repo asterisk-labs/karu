@@ -196,6 +196,30 @@ jobs:
           TSAN_OPTIONS: halt_on_error=1
         run: ctest --test-dir build --output-on-failure
 
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out Karu
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install native dependencies
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/google-chrome.list \
+            /etc/apt/sources.list.d/google-chrome.sources
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-19 libclang-rt-19-dev libcurl4-openssl-dev libssl-dev
+
+      - name: Fuzz each target for 60 seconds
+        env:
+          CC: clang-19
+          CXX: clang++-19
+        run: make fuzz JOBS=4 FUZZ_TIME=60
+
   coverage:
     name: Coverage
     runs-on: ubuntu-24.04
