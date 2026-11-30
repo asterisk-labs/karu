@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -140,6 +141,31 @@ int download_progress(void* data, std::uint64_t completed, std::uint64_t total) 
     return progress.cancel ? 0 : 1;
 }
 
+// One directory per run, so concurrent runs and leftover files cannot collide.
+class ScratchDirectory {
+  public:
+    ScratchDirectory() {
+        std::random_device random;
+        do {
+            path_ =
+                std::filesystem::temp_directory_path() / ("karu-http-" + std::to_string(random()));
+        } while (!std::filesystem::create_directory(path_));
+    }
+    ~ScratchDirectory() {
+        std::error_code error;
+        std::filesystem::remove_all(path_, error);
+    }
+    ScratchDirectory(const ScratchDirectory&) = delete;
+    ScratchDirectory& operator=(const ScratchDirectory&) = delete;
+
+    [[nodiscard]] std::filesystem::path operator/(std::string_view name) const {
+        return path_ / name;
+    }
+
+  private:
+    std::filesystem::path path_;
+};
+
 bool has_temporary_for(const std::filesystem::path& destination) {
     const std::string prefix = destination.filename().string() + ".karu.part.";
     std::error_code error;
@@ -194,6 +220,7 @@ int main(int argc, char** argv) {
     if (argc != 2)
         return 2;
     const std::string base = "http://127.0.0.1:" + std::string(argv[1]);
+    const ScratchDirectory scratch;
 
     karu_config* config = nullptr;
     karu_client* client = nullptr;
@@ -290,8 +317,7 @@ int main(int argc, char** argv) {
     check(karu_resolve((base + "/empty").c_str(), &empty) == KARU_OK, "resolve empty object");
     check(karu_client_size(client, empty, &size) == KARU_OK && size == 0,
           "empty object size from Content-Range");
-    const auto empty_download_path =
-        std::filesystem::temp_directory_path() / "karu-http-download-empty.bin";
+    const auto empty_download_path = scratch / "karu-http-download-empty.bin";
     std::error_code empty_download_error;
     std::filesystem::remove(empty_download_path, empty_download_error);
     karu_download_result empty_download = KARU_DOWNLOAD_RESULT_INIT;
@@ -945,12 +971,10 @@ int main(int argc, char** argv) {
     check(fetch(client, base + "/etag", 10, small, "\"e0\"") == KARU_ERR_PRECONDITION,
           "a stale ETag fails the read");
 
-    const auto download_path = std::filesystem::temp_directory_path() / "karu-http-download.bin";
-    const auto cancelled_path =
-        std::filesystem::temp_directory_path() / "karu-http-download-cancelled.bin";
-    const auto changed_path =
-        std::filesystem::temp_directory_path() / "karu-http-download-changed.bin";
-    const auto probe_path = std::filesystem::temp_directory_path() / "karu-http-download-probe.bin";
+    const auto download_path = scratch / "karu-http-download.bin";
+    const auto cancelled_path = scratch / "karu-http-download-cancelled.bin";
+    const auto changed_path = scratch / "karu-http-download-changed.bin";
+    const auto probe_path = scratch / "karu-http-download-probe.bin";
     std::error_code download_error;
     std::filesystem::remove(download_path, download_error);
     std::filesystem::remove(cancelled_path, download_error);
