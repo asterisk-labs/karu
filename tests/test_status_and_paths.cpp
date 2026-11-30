@@ -149,6 +149,11 @@ void builder_rejections() {
     OK(timeout.set("AWS_METADATA_SERVICE_TIMEOUT", "0").has_value());
     OK(!timeout.freeze().has_value());
     ConfigBuilder concurrency(false);
+    OK(concurrency.set("KARU_CONCURRENCY", "64 ").has_value());
+    const auto padded = concurrency.freeze();
+    OK(!padded.has_value());
+    if (!padded)
+        EQS(padded.error(), "KARU_CONCURRENCY must be an integer in [1, 4096], not '64 '");
     OK(concurrency.set("KARU_CONCURRENCY", "0").has_value());
     OK(!concurrency.freeze().has_value());
     ConfigBuilder attempts(false);
@@ -307,6 +312,10 @@ void redaction() {
     EQS(redact_url("https://host/object#token"), "https://host/object#<redacted>");
     EQS(redact_url("https://host/object"), "https://host/object");
     EQS(redact_url("/local/path"), "/local/path");
+    EQS(redact_urls("SSO token expired, open https://sso.example/start?code=secret now"),
+        "SSO token expired, open https://sso.example/start?<redacted> now");
+    EQS(redact_urls("see 'https://u:p@host/x'"), "see 'https://<redacted>@host/x'");
+    EQS(redact_urls("no links here"), "no links here");
     EQS(redact_url(""), "");
     // A '@' after the authority is part of the path, not userinfo.
     EQS(redact_url("https://host/path@name"), "https://host/path@name");

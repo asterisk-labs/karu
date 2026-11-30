@@ -4,6 +4,10 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- Option names and header values are folded and trimmed in ASCII regardless of locale.
+
 ## [0.5.1] - 2026-11-29
 
 ### Changed

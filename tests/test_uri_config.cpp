@@ -2,6 +2,7 @@
 #include "karu/karu.h"
 #include "test_support.hpp"
 
+#include <clocale>
 #include <cstdlib>
 #include <filesystem>
 #include <string>
@@ -269,6 +270,25 @@ void test_config_precedence() {
         unset_env(home_name);
     else
         set_env(home_name, old_home.c_str());
+
+    // Option names and header values are ASCII whatever the host locale: tr_TR
+    // folds 'i' to a non-ASCII byte, and macOS UTF-8 locales treat 0xA0, the
+    // last byte of U+00E0 in UTF-8, as space. setlocale is process-wide, so this
+    // runs before any client has started threads.
+    const auto locale_independent = [] {
+        EQS(canonical_option_name("aws_region"), "AWS_REGION");
+        ConfigBuilder headers(false);
+        OK(headers.set("karu_http_headers", "X-Name: caf\xC3\xA0"));
+        const auto parsed = must_freeze(headers).configured_headers();
+        OK(parsed.size() == 1 && parsed.front().value == "caf\xC3\xA0");
+    };
+    const std::string previous_locale = std::setlocale(LC_CTYPE, nullptr);
+    locale_independent();
+    for (const char* name : {"tr_TR.ISO8859-9", "tr_TR.iso88599", "tr_TR.UTF-8", "en_US.UTF-8"}) {
+        if (std::setlocale(LC_CTYPE, name) != nullptr)
+            locale_independent();
+    }
+    std::setlocale(LC_CTYPE, previous_locale.c_str());
 }
 
 } // namespace karu::test
