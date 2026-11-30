@@ -1,6 +1,7 @@
 #include "backends/aws_profile.hpp"
 #include "backends/contract.hpp"
 #include "backends/crypto.hpp"
+#include "backends/url.hpp"
 #include "locator.hpp"
 #include "process.hpp"
 #include "test_support.hpp"
@@ -100,6 +101,27 @@ void test_s3_request() {
     OK(dotted_request.has_value());
     if (dotted_request)
         EQS(dotted_request->url, "https://s3.us-west-2.amazonaws.com/bucket.with.dots/key");
+
+    // Put in the host, this bucket would send the signed request to 127.0.0.1.
+    Resolved hostile_object = must_resolve("s3://bucket/key");
+    hostile_object.container = "2130706433?";
+    const backends::RequestContext hostile_context{
+        exact_config, hostile_object, &exact_credentials, "bytes=0-0", {}, {}, 1'440'938'160};
+    auto path_style = backends::s3_provider().prepare_request(hostile_context);
+    OK(path_style.has_value());
+    if (path_style) {
+        const auto parts = backends::split_url(path_style->url);
+        OK(parts && parts->authority == "s3.us-east-1.amazonaws.com");
+    }
+    ConfigBuilder forced_virtual(false);
+    OK(forced_virtual.set("AWS_VIRTUAL_HOSTING", "YES"));
+    const ConfigSnapshot forced_config = must_freeze(forced_virtual);
+    const backends::RequestContext forced_context{
+        forced_config, hostile_object, &exact_credentials, "bytes=0-0", {}, {}, 1'440'938'160};
+    auto refused = backends::s3_provider().prepare_request(forced_context);
+    OK(!refused);
+    if (!refused)
+        EQ(refused.error().status, KARU_ERR_CONFIG);
 
     karu::ConfigBuilder explicit_virtual(false);
     OK(explicit_virtual.set("AWS_ACCESS_KEY_ID", "access"));

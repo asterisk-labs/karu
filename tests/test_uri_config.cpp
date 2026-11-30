@@ -42,6 +42,57 @@ void test_uri_identity() {
 
     OK(!karu::resolve("/vsis3_streaming/bucket/key"));
     OK(!karu::resolve("/vsicurl_streaming/https://example.test/a"));
+
+    auto localhost = must_resolve("file://LocalHost/tmp/a%20b%23.bin");
+    EQS(localhost.target, "/tmp/a b#.bin");
+    EQS(localhost.canonical_uri, "file:///tmp/a%20b%23.bin");
+    EQS(must_resolve("file://C:/data/a.bin").target, "C:/data/a.bin");
+#ifdef _WIN32
+    EQS(must_resolve("file:///C:/data/a.bin").target, "C:/data/a.bin");
+#endif
+    // The canonical URI must resolve to the same file, not to a window.
+    auto again = must_resolve("file:///tmp/a%25%23bytes=0-1");
+    auto reparsed = must_resolve(again.canonical_uri);
+    EQS(reparsed.target, "/tmp/a%#bytes=0-1");
+    EQ(reparsed.window_length, again.window_length);
+    for (const char* rejected :
+         {"file://host/etc/hosts", "file://user@localhost/tmp/a", "file://localhost",
+          "file:///tmp/a%2", "file:///tmp/a%zz", "file:///tmp/a%00b"}) {
+        OK(!karu::resolve(rejected));
+    }
+
+    auto pull_request = must_resolve("hf://datasets/org/repo@refs%2Fpr%2F1/data/a b.bin");
+    EQS(pull_request.target, "/datasets/org/repo/resolve/refs%2Fpr%2F1/data/a%20b.bin");
+    EQS(must_resolve("hf://Org_1/my.repo-2/f").target, "/Org_1/my.repo-2/resolve/main/f");
+    // The owner and the name each have up to 96 characters.
+    const std::string longest(96, 'r');
+    OK(karu::resolve("hf://" + std::string(40, 'o') + "/" + std::string(60, 'r') + "/f"));
+    OK(karu::resolve("hf://" + longest + "/" + longest + "/f"));
+    OK(!karu::resolve("hf://org/" + longest + "r/f"));
+    OK(!karu::resolve("hf://" + longest + "o/repo/f"));
+    for (const char* rejected :
+         {"hf://org/repo#x/file", "hf://org/repo?x/file", "hf://org/re--po/file",
+          "hf://org/re..po/file", "hf://-org/repo/file", "hf://org/repo./file",
+          "hf://or:g/repo/file", "hf://org/repo@main%/file", "hf://datasets/o%2Fg/repo/file"}) {
+        OK(!karu::resolve(rejected));
+    }
+
+    // A crafted bucket must not be able to change the request URL. Provider naming
+    // rules stay with the provider, so legacy and S3-compatible names still resolve.
+    for (const char* accepted : {"s3://my.bucket-1/k", "/vsis3/123/k", "s3://Legacy_Bucket/k",
+                                 "s3://ab/k", "gs://bucket_with_underscores/k", "az://$root/b",
+                                 "abfs://file-system-1/p", "source://Account_1/product/key"}) {
+        OK(karu::resolve(accepted));
+    }
+    for (const char* rejected :
+         {"s3://2130706433?/k", "s3://a@b/k", "s3://host:80/k", "s3://buc ket/k",
+          "s3://bucket\r\n/k", "s3://back\\slash/k", "s3://a%2Fb/k", "s3://[::1]/k", "/vsis3/b?x/k",
+          "gs://x#y/k", "gs://a@bucket/k", "az://c?x/b", "abfs://fs@account.dfs.core.windows.net/p",
+          "/vsiaz/c:1/b", "source://acc?ount/product/key", "source://acc@ount/product/key"}) {
+        OK(!karu::resolve(rejected));
+    }
+    // Only the container is constrained; the key keeps its characters.
+    EQS(must_resolve("az://container/c?x/b").key, "c?x/b");
 }
 
 void test_windows() {
@@ -53,6 +104,11 @@ void test_windows() {
     OK(karu::resolve("/vsisubfile/1000_-1,/tmp/a")->window_length == karu::TO_END);
     OK(!karu::resolve("https://example.test/a#bytes=10-4"));
     OK(!karu::resolve("/vsisubfile/1_2"));
+    // The window end must stay representable, or reads at its tail would wrap.
+    OK(!karu::resolve("/vsisubfile/18446744073709551000_1000,/tmp/a"));
+    OK(!karu::resolve("/vsisubfile/1000_18446744073709551000,/tmp/a#bytes=18446744073709550000-"));
+    auto last = must_resolve("/vsisubfile/18446744073709551000_615,/tmp/a");
+    EQ(last.window_length, 615u);
 
     auto source =
         must_resolve("/vsisubfile/1048576_8388608,/vsisource/account/product/archive.cozip");

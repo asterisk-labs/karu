@@ -201,6 +201,12 @@ void uri_rejections() {
     auto malformed = resolve("ftp://host/object");
     OK(!malformed.has_value());
     OK(malformed.error().code != ResolveErrorCode::Unsupported);
+    auto with_password = resolve("sftp://user:secret@host/f?token=hidden");
+    OK(!with_password.has_value());
+    if (!with_password) {
+        EQS(with_password.error().message,
+            "unknown scheme in 'sftp://<redacted>@host/f?<redacted>'");
+    }
 
     // Nesting is bounded rather than recursive without limit.
     std::string deep = "/tmp/object";

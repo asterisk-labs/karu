@@ -131,7 +131,8 @@ KARU_API int karu_client_max_attempts(const karu_client* client);
 
 typedef struct karu_locator karu_locator;
 
-// Resolves a local path, supported URI, or VSI path.
+// Resolves a local path, supported URI, or VSI path. A file:// URI takes an
+// empty or localhost authority, and its path is percent-decoded.
 KARU_API karu_status karu_resolve(const char* uri, karu_locator** out);
 KARU_API void karu_locator_free(karu_locator* locator);
 KARU_API const char* karu_locator_uri(const karu_locator* locator);

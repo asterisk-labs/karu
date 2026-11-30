@@ -4,8 +4,25 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- Hugging Face revisions can contain `/` when written as `%2F`, for example
+  `hf://datasets/org/repo@refs%2Fpr%2F1/file`.
+
+### Changed
+
+- `file://` accepts only an empty or `localhost` authority and percent-decodes its path.
+- Bucket, container and account names that contain URL delimiters, spaces or control
+  characters fail at resolve time. S3 puts a bucket in the host only when it is a valid
+  host name; with `AWS_VIRTUAL_HOSTING=YES` any other bucket fails with
+  `KARU_ERR_CONFIG`. Azure account names and endpoint suffixes are checked before they
+  become the host.
+- Hugging Face owner and repository names follow the Hub's naming rules.
+
 ### Fixed
 
+- Reject `/vsisubfile/` windows whose end overflows. `karu_client_read_ends` could
+  return bytes from a wrapped offset.
 - Option names and header values are folded and trimmed in ASCII regardless of locale.
 
 ## [0.5.1] - 2026-11-29

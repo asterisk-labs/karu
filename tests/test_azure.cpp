@@ -142,6 +142,31 @@ void test_azure_request() {
             OK(!sas_request->http.follow_redirects);
         }
     }
+
+    // Tokens come from credential servers; one carrying CR/LF must not split a header.
+    ProviderCredentials injected;
+    injected.account_name = "account";
+    injected.bearer_token = "x\r\nX-Injected: y";
+    auto injected_request =
+        azure_request_builder.materialize(azure, ResolvedCredentials{injected}, 0, 1);
+    OK(!injected_request && injected_request.error().status == KARU_ERR_CONFIG);
+
+    // The account becomes the host, so a crafted one must not move the request.
+    for (const char* account : {"2130706433?", "evil.example#", "a@b", "ab"}) {
+        karu::ConfigBuilder hostile(false);
+        OK(hostile.set("AZURE_STORAGE_ACCOUNT", account));
+        OK(hostile.set("AZURE_STORAGE_SAS_TOKEN", "sv=2021&sig=abc"));
+        karu::RequestBuilder hostile_builder(must_freeze(hostile));
+        auto hostile_request = hostile_builder.prepare(azure, 0, 1);
+        OK(!hostile_request && hostile_request.error().status == KARU_ERR_CONFIG);
+    }
+    karu::ConfigBuilder suffix(false);
+    OK(suffix.set("AZURE_STORAGE_CONNECTION_STRING",
+                  "AccountName=account;SharedAccessSignature=sv=2021&sig=abc;"
+                  "EndpointSuffix=evil.example/x?"));
+    karu::RequestBuilder suffix_builder(must_freeze(suffix));
+    auto suffix_request = suffix_builder.prepare(azure, 0, 1);
+    OK(!suffix_request && suffix_request.error().message.contains("EndpointSuffix"));
 }
 
 } // namespace karu::test

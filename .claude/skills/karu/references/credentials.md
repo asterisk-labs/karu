@@ -97,7 +97,8 @@ Request details:
 - Endpoint: `AWS_S3_ENDPOINT` (aliases `AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT_URL`) is a
   service root. The default is `s3.<region>.amazonaws.com` with virtual hosting
   (`bucket.s3.<region>.amazonaws.com`), except that buckets containing a dot use path
-  style so the wildcard certificate still matches. Custom endpoints default to path style
+  style so the wildcard certificate still matches, and so do names that are not valid host
+  names. With `AWS_VIRTUAL_HOSTING=YES`, such a bucket fails with `KARU_ERR_CONFIG`. Custom endpoints default to path style
   (`AWS_VIRTUAL_HOSTING=NO`); MinIO and most S3-compatible stores want that.
 - `AWS_REQUEST_PAYER=requester` adds a signed `x-amz-request-payer` header.
 - Signing is SigV4 with `UNSIGNED-PAYLOAD`; it covers host, range, `x-amz-content-sha256`,

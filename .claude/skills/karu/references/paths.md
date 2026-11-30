@@ -28,13 +28,17 @@ canonical forms and messages below were printed by `karu_resolve` in karu 0.5.1.
 | Source Cooperative | `source://account/product/key` | `/vsisource/account/product/key` | account, `product/key` | `<SOURCE_ENDPOINT>/account/product/key` |
 
 - Anything that contains no `://` and does not start with `/vsi` is a local path.
-- `file://` removes only the scheme: `file:///data/a.bin` reads `/data/a.bin`. There is no
-  host part.
+- `file://` takes an empty or `localhost` authority (RFC 8089): `file:///data/a.bin` and
+  `file://localhost/data/a.bin` read `/data/a.bin`. Any other host fails. The path is
+  percent-decoded (`%20` is a space); malformed escapes and `%00` fail.
 - Schemes and VSI prefixes are case sensitive and lowercase. `S3://bucket/key` is an
   unknown scheme.
 - A `/vsicurl/` target must itself start with `http://` or `https://`.
 - Cloud URIs need a non-empty container and a non-empty key: `s3://bucket` and
   `s3://bucket/` are malformed.
+- Bucket, container and account names cannot contain spaces, control characters or any of
+  `/ ? # @ : % \ [ ]`, because they become part of the request URL. Other provider naming
+  rules are left to the provider, so legacy S3 names such as `Legacy_Bucket` resolve.
 
 ## 2. Canonical identity
 
@@ -107,8 +111,9 @@ Consequences:
 - `hf://owner/name/path` is a model repository; `hf://datasets/owner/name/path` and
   `hf://spaces/owner/name/path` select the other repository kinds.
 - `@revision` after the repository name selects a branch, tag or commit; the default is
-  `main`. The revision is percent-encoded and cannot contain `/`, so name a branch such
-  as `refs/pr/1` by its commit hash.
+  `main`. Write a `/` inside the revision as `%2F`: `@refs%2Fpr%2F1` reads pull request 1.
+- Owner and repository names follow the Hub's rules: letters, digits, `-`, `_` and `.`,
+  no `--` or `..`, at most 96 characters each.
 - `hf://datasets/org/repo@v1.0/data/x.bin` requests
   `https://huggingface.co/datasets/org/repo/resolve/v1.0/data/x.bin`. `HF_ENDPOINT`
   replaces the host part.
