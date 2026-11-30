@@ -41,6 +41,12 @@ std::string generate_private_key_pem() {
     return std::string(data, static_cast<std::size_t>(size));
 }
 
+// path::string() uses the ANSI code page on Windows; the library takes UTF-8.
+std::string utf8(const std::filesystem::path& path) {
+    const std::u8string text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
 } // namespace
 
 TempTree::TempTree(std::string_view label) {
@@ -51,7 +57,7 @@ TempTree::TempTree(std::string_view label) {
     std::error_code error;
     std::filesystem::remove_all(path, error);
     std::filesystem::create_directories(path, error);
-    root_ = path.string();
+    root_ = utf8(path);
 }
 
 TempTree::~TempTree() {
@@ -67,12 +73,11 @@ std::string TempTree::write(std::string_view relative, std::string_view contents
     std::ofstream stream(full, std::ios::binary | std::ios::trunc);
     stream.write(contents.data(), static_cast<std::streamsize>(contents.size()));
     stream.close();
-    return full.string();
+    return utf8(full);
 }
 
 std::string TempTree::absent(std::string_view relative) const {
-    return (std::filesystem::path(os::path_from_utf8(root_)) / os::path_from_utf8(relative))
-        .string();
+    return utf8(std::filesystem::path(os::path_from_utf8(root_)) / os::path_from_utf8(relative));
 }
 
 const std::string& test_private_key_pem() {
