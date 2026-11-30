@@ -82,8 +82,9 @@ std::mt19937 retry_generator(const void* identity) {
 
 std::string timeout_detail(const Transfer& transfer,
                            std::string_view reason = "request timeout exceeded") {
-    const std::string& uri = transfer.request_url.empty() ? transfer.locator->resolved.canonical_uri
-                                                          : transfer.request_url;
+    const std::string& uri = transfer.exchange->request_url.empty()
+                                 ? transfer.locator->resolved.canonical_uri
+                                 : transfer.exchange->request_url;
     return concat(redact_url(uri), ": ", reason);
 }
 
@@ -525,14 +526,14 @@ void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer,
                             bool prepared) noexcept {
     try {
         if (prepared) {
-            if (transfer->deadline.expired()) {
+            if (transfer->exchange->deadline.expired()) {
                 const std::string detail = timeout_detail(*transfer);
                 finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                 return;
             }
         } else {
-            transfer->deadline.start(options_.request_timeout_seconds);
-            if (transfer->deadline.expired()) {
+            transfer->exchange->deadline.start(options_.request_timeout_seconds);
+            if (transfer->exchange->deadline.expired()) {
                 const std::string detail = timeout_detail(*transfer);
                 finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                 return;
@@ -543,43 +544,44 @@ void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer,
                 return;
             }
 
-            if (transfer->region_hint.empty())
-                transfer->region_hint = request_builder_.known_region(*transfer->locator);
+            if (transfer->exchange->region_hint.empty())
+                transfer->exchange->region_hint = request_builder_.known_region(*transfer->locator);
             const bool with_credentials =
                 RequestBuilder::needs_credentials(transfer->locator->resolved.backend);
             // credential_loop() resolves these transfers before queue_http().
-            assert(!with_credentials || transfer->credentials_ready);
-            const std::uint64_t first = transfer->offset + transfer->resumed;
-            const std::uint64_t length = transfer->length - transfer->resumed;
+            assert(!with_credentials || transfer->exchange->credentials_ready);
+            const std::uint64_t first = transfer->offset + transfer->exchange->resumed;
+            const std::uint64_t length = transfer->length - transfer->exchange->resumed;
             const std::string_view pin = transport::version_pin(*transfer);
-            auto request =
-                with_credentials
-                    ? request_builder_.materialize(*transfer->locator, transfer->credentials, first,
-                                                   length, transfer->region_hint, pin)
-                    : request_builder_.prepare(*transfer->locator, first, length,
-                                               transfer->region_hint, pin);
+            auto request = with_credentials
+                               ? request_builder_.materialize(
+                                     *transfer->locator, transfer->exchange->credentials, first,
+                                     length, transfer->exchange->region_hint, pin)
+                               : request_builder_.prepare(*transfer->locator, first, length,
+                                                          transfer->exchange->region_hint, pin);
             if (!request) {
                 finish_transfer(std::move(transfer), request.error().status,
                                 request.error().message);
                 return;
             }
-            if (transfer->deadline.expired()) {
+            if (transfer->exchange->deadline.expired()) {
                 const std::string detail = timeout_detail(*transfer);
                 finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                 return;
             }
-            transfer->request_url = std::move(request->url);
-            transfer->request_range = std::move(request->range);
-            transfer->request_headers = std::move(request->headers);
-            transfer->http = std::make_unique<HttpRequestOptions>(std::move(request->http));
+            transfer->exchange->request_url = std::move(request->url);
+            transfer->exchange->request_range = std::move(request->range);
+            transfer->exchange->request_headers = std::move(request->headers);
+            transfer->exchange->http =
+                std::make_unique<HttpRequestOptions>(std::move(request->http));
             if (!request->routing_region.empty())
-                transfer->region_hint = std::move(request->routing_region);
+                transfer->exchange->region_hint = std::move(request->routing_region);
         }
 
         // Wait for the host's first lookup; see HostResolver.
         HostResolver::Entry target;
-        if (transfer->http->proxy.empty())
-            target = resolver_.entry(transfer->request_url);
+        if (transfer->exchange->http->proxy.empty())
+            target = resolver_.entry(transfer->exchange->request_url);
         if (target.waiting) {
             loop.resolving.push_back(std::move(transfer));
             return;
@@ -604,7 +606,7 @@ void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer,
             finish_transfer(std::move(transfer), KARU_ERR_NOMEM, "curl_easy_init: out of memory");
             return;
         }
-        transfer->http_buffers = std::make_unique<HttpBuffers>();
+        transfer->exchange->http_buffers = std::make_unique<HttpBuffers>();
 
         if (auto configured = transport::configure(*transfer, share_.get(), options_);
             !configured) {
@@ -772,8 +774,8 @@ void Engine::io_loop(IoLoop& loop) {
             // Publish the free slot before delivering the completion.
             publish_occupied(loop);
 
-            if (transfer->http_status == 0) {
-                curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &transfer->http_status);
+            if (transfer->exchange->http_status == 0) {
+                curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &transfer->exchange->http_status);
             }
             {
                 BatchCounters& counters = transfer->batch->counters;
@@ -782,7 +784,8 @@ void Engine::io_loop(IoLoop& loop) {
                     connects > 0) {
                     counters.add(counters.new_connections, static_cast<std::uint64_t>(connects));
                 }
-                if (transfer->http_status == 429 || transfer->http_status == 503)
+                if (transfer->exchange->http_status == 429 ||
+                    transfer->exchange->http_status == 503)
                     counters.add(counters.throttled, 1);
             }
             // Every push below leaves the transfer here when it throws.
@@ -793,42 +796,44 @@ void Engine::io_loop(IoLoop& loop) {
                     continue;
                 }
 
-                if (transfer->deadline.expired()) {
+                if (transfer->exchange->deadline.expired()) {
                     const std::string detail = timeout_detail(*transfer);
                     recycle_handle(loop, *transfer);
                     finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                     continue;
                 }
 
-                if (transfer->response_region.empty() &&
+                if (transfer->exchange->response_region.empty() &&
                     transfer->locator->resolved.backend == Backend::S3) {
-                    transfer->response_region = transport::detail::s3_region(std::string_view(
-                        transfer->http_buffers->error_body.data(), transfer->error_body_size));
+                    transfer->exchange->response_region = transport::detail::s3_region(
+                        std::string_view(transfer->exchange->http_buffers->error_body.data(),
+                                         transfer->exchange->error_body_size));
                 }
-                if (!transfer->region_retried &&
-                    backends::valid_aws_region(transfer->response_region) &&
-                    transfer->response_region != transfer->region_hint &&
+                if (!transfer->exchange->region_retried &&
+                    backends::valid_aws_region(transfer->exchange->response_region) &&
+                    transfer->exchange->response_region != transfer->exchange->region_hint &&
                     transfer->locator->resolved.backend == Backend::S3) {
                     // The region is part of SigV4, so rebuild and sign the request.
-                    transfer->region_hint = transfer->response_region;
-                    request_builder_.remember_region(*transfer->locator, transfer->response_region);
-                    transfer->region_retried = true;
+                    transfer->exchange->region_hint = transfer->exchange->response_region;
+                    request_builder_.remember_region(*transfer->locator,
+                                                     transfer->exchange->response_region);
+                    transfer->exchange->region_retried = true;
                     recycle_handle(loop, *transfer);
                     loop.pending.push_front(std::move(transfer));
                     continue;
                 }
 
-                if (!transfer->credentials_retried &&
+                if (!transfer->exchange->credentials_retried &&
                     transport::detail::credentials_expired(*transfer)) {
                     // Authentication failures get one fresh lookup outside the
                     // ordinary retry budget.
-                    request_builder_.invalidate_credentials(*transfer->locator,
-                                                            transfer->credentials.generation);
+                    request_builder_.invalidate_credentials(
+                        *transfer->locator, transfer->exchange->credentials.generation);
                     transfer->batch->counters.add(transfer->batch->counters.credential_refreshes,
                                                   1);
-                    transfer->credentials_retried = true;
-                    transfer->credentials = {};
-                    transfer->credentials_ready = false;
+                    transfer->exchange->credentials_retried = true;
+                    transfer->exchange->credentials = {};
+                    transfer->exchange->credentials_ready = false;
                     recycle_handle(loop, *transfer);
                     {
                         std::lock_guard lock(queue_mutex_);
@@ -839,20 +844,20 @@ void Engine::io_loop(IoLoop& loop) {
                 }
 
                 if (transport::unreachable(result))
-                    ++transfer->unreachable_attempts;
-                if (transfer->attempt + 1 < options_.max_attempts &&
-                    transfer->unreachable_attempts < transport::kUnreachableAttempts &&
+                    ++transfer->exchange->unreachable_attempts;
+                if (transfer->exchange->attempt + 1 < options_.max_attempts &&
+                    transfer->exchange->unreachable_attempts < transport::kUnreachableAttempts &&
                     transport::retryable(*transfer, result)) {
-                    ++transfer->attempt;
+                    ++transfer->exchange->attempt;
                     BatchCounters& counters = transfer->batch->counters;
                     counters.add(counters.retries, 1);
-                    const std::uint64_t kept = transfer->resumed;
+                    const std::uint64_t kept = transfer->exchange->resumed;
                     transport::plan_resume(*transfer);
-                    if (transfer->resumed > kept)
+                    if (transfer->exchange->resumed > kept)
                         counters.add(counters.resumed, 1);
                     const auto delay = transport::detail::retry_delay(
-                        transfer->attempt, transfer->retry_after, random);
-                    if (!transfer->deadline.can_wait_for(delay)) {
+                        transfer->exchange->attempt, transfer->exchange->retry_after, random);
+                    if (!transfer->exchange->deadline.can_wait_for(delay)) {
                         const std::string detail = timeout_detail(
                             *transfer, "request timeout leaves no time for another attempt");
                         recycle_handle(loop, *transfer);
@@ -1035,7 +1040,7 @@ void Engine::credential_loop() {
             continue;
         }
 
-        transfer->deadline.start(options_.request_timeout_seconds);
+        transfer->exchange->deadline.start(options_.request_timeout_seconds);
         try {
             auto credentials = request_builder_.resolve_credentials(*transfer->locator);
             if (!credentials) {
@@ -1047,14 +1052,14 @@ void Engine::credential_loop() {
                 discard_transfer(std::move(transfer));
                 continue;
             }
-            if (transfer->deadline.expired()) {
+            if (transfer->exchange->deadline.expired()) {
                 const std::string detail = timeout_detail(*transfer);
                 finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
                 continue;
             }
 
-            transfer->credentials = std::move(*credentials);
-            transfer->credentials_ready = true;
+            transfer->exchange->credentials = std::move(*credentials);
+            transfer->exchange->credentials_ready = true;
             queue_http(std::move(transfer));
         } catch (const std::bad_alloc&) {
             finish_transfer(std::move(transfer), KARU_ERR_NOMEM,

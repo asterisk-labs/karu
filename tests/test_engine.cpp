@@ -618,17 +618,18 @@ void test_planner_scope() {
 void test_transport_statuses() {
     SECTION("transport status classification");
     karu::Transfer transfer;
-    transfer.http_buffers = std::make_unique<karu::HttpBuffers>();
-    transfer.request_url = "https://example.test/object";
-    transfer.http_status = 302;
+    transfer.exchange = std::make_unique<karu::HttpExchange>();
+    transfer.exchange->http_buffers = std::make_unique<karu::HttpBuffers>();
+    transfer.exchange->request_url = "https://example.test/object";
+    transfer.exchange->http_status = 302;
     OK(!karu::transport::succeeded(transfer, CURLE_OK));
     EQ(karu::transport::failure(transfer, CURLE_OK).status, KARU_ERR_HTTP);
-    transfer.http_status = 404;
+    transfer.exchange->http_status = 404;
     EQ(karu::transport::failure(transfer, CURLE_OK).status, KARU_ERR_NOT_FOUND);
-    transfer.http_status = 412;
+    transfer.exchange->http_status = 412;
     EQ(karu::transport::failure(transfer, CURLE_OK).status, KARU_ERR_PRECONDITION);
-    transfer.request_url = "https://example.test/object?token=secret";
-    transfer.http_status = 404;
+    transfer.exchange->request_url = "https://example.test/object?token=secret";
+    transfer.exchange->http_status = 404;
     const auto redacted = karu::transport::failure(transfer, CURLE_OK);
     OK(redacted.detail.find("secret") == std::string::npos);
     OK(redacted.detail.find("<redacted>") != std::string::npos);
@@ -636,10 +637,10 @@ void test_transport_statuses() {
     auto transfer_locator = std::make_shared<karu::Locator>();
     transfer_locator->resolved.backend = karu::Backend::S3;
     transfer.locator = std::move(transfer_locator);
-    transfer.http_status = 403;
+    transfer.exchange->http_status = 403;
     constexpr std::string_view expired = "<Error><Code>ExpiredToken</Code></Error>";
-    std::memcpy(transfer.http_buffers->error_body.data(), expired.data(), expired.size());
-    transfer.error_body_size = expired.size();
+    std::memcpy(transfer.exchange->http_buffers->error_body.data(), expired.data(), expired.size());
+    transfer.exchange->error_body_size = expired.size();
     OK(karu::transport::detail::credentials_expired(transfer));
     EQS(karu::transport::detail::s3_region("<Error><Region>eu-west-1</Region></Error>"),
         "eu-west-1");
@@ -660,6 +661,7 @@ void test_transport_statuses() {
     scattered.locator = std::make_shared<karu::Locator>(must_resolve("https://example.test/body"));
     scattered.length = payload.size();
     scattered.scattered = true;
+    scattered.exchange = std::make_unique<karu::HttpExchange>();
     auto part = [](std::uint64_t offset, auto& buffer) {
         karu::Part value;
         value.relative_offset = offset;

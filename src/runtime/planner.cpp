@@ -139,6 +139,8 @@ TransferPlan plan_transfers(BatchCore& batch, std::span<const Request> requests,
         transfer->offset = head.absolute_offset;
         transfer->length = head.request->length;
         transfer->if_match = head.request->if_match;
+        if (head.request->locator->resolved.backend != Backend::File)
+            transfer->exchange = std::make_unique<HttpExchange>();
         Part first_part{};
         first_part.length = head.request->length;
         first_part.buffer = head.request->buffer;

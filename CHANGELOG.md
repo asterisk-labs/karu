@@ -29,6 +29,8 @@ Notable user-visible changes are recorded here.
   A failing `credential_process` reports the first line of its stderr. URLs in quoted
   text are redacted.
 - The Hugging Face token file is read on a credential worker instead of the I/O thread.
+- A submitted local range holds about 330 bytes until it completes, down from about
+  1 KiB, and planning a batch of them takes about half as long.
 
 ### Fixed
 
