@@ -684,6 +684,13 @@ void test_cpp_facade() {
     OK(!karu::os::hard_links_unavailable(EEXIST));
     OK(!karu::os::hard_links_unavailable(EACCES));
 #endif
+    // A path that is not UTF-8 fails to open; on Windows it must not throw.
+    karu::os::File invalid_path;
+    const std::error_code invalid_error = invalid_path.open("karu-missing-\xff.bin");
+    OK(static_cast<bool>(invalid_error));
+#ifdef _WIN32
+    OK(invalid_error == std::errc::illegal_byte_sequence);
+#endif
     auto config = karu::Config::empty();
     OK(config.has_value());
     if (!config)

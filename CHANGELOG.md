@@ -27,7 +27,10 @@ Notable user-visible changes are recorded here.
   `KARU_HTTP_HEADERS` is set.
 - Reject `/vsisubfile/` windows whose end overflows. `karu_client_read_ends` could
   return bytes from a wrapped offset.
+- Paths that are not valid UTF-8 fail with an error on Windows instead of aborting the
+  host process.
 - Option names and header values are folded and trimmed in ASCII regardless of locale.
+- Local reads and writes larger than 2 GiB work on macOS.
 - A 206 body shorter than its `Content-Range` is retried and explained.
 
 ## [0.5.1] - 2026-11-29
