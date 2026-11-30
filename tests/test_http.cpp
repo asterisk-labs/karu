@@ -673,6 +673,29 @@ int main(int argc, char** argv) {
         karu_client_free(backend_client);
     }
 
+    // A batch read resolves the Hugging Face token file on a credential worker
+    // and still sends it.
+    const auto hf_token_path = scratch / "karu-http-hf-token";
+    {
+        std::ofstream token_file(hf_token_path, std::ios::binary | std::ios::trunc);
+        token_file << "file-token\n";
+        check(token_file.good(), "write Hugging Face token file");
+    }
+    karu_config* hf_config = nullptr;
+    karu_client* hf_client = nullptr;
+    check(karu_config_create_empty(&hf_config) == KARU_OK, "create Hugging Face config");
+    check(karu_config_set_option(hf_config, "HF_ENDPOINT", base.c_str()) == KARU_OK &&
+              karu_config_set_option(hf_config, "HF_TOKEN_PATH", hf_token_path.string().c_str()) ==
+                  KARU_OK,
+          "set Hugging Face endpoint and token file");
+    check(karu_client_create(hf_config, &hf_client) == KARU_OK, "create Hugging Face client");
+    karu_config_free(hf_config);
+    std::array<unsigned char, 37> hf_bytes{};
+    check(fetch(hf_client, "hf://datasets/org/repo/require-bearer", 111, hf_bytes) == KARU_OK,
+          "batch read sends the token from the token file");
+    check_bytes(hf_bytes, 111, "Hugging Face range contents");
+    karu_client_free(hf_client);
+
     const auto ends_verdict = [&](const std::string& path) {
         std::array<unsigned char, 1> verdict{};
         return fetch(client, base + "/ends-verdict" + path, 0, verdict) == KARU_OK &&

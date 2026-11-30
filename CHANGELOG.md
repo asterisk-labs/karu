@@ -28,6 +28,7 @@ Notable user-visible changes are recorded here.
 - Credential errors name the source and quote the server's error code and description.
   A failing `credential_process` reports the first line of its stderr. URLs in quoted
   text are redacted.
+- The Hugging Face token file is read on a credential worker instead of the I/O thread.
 
 ### Fixed
 

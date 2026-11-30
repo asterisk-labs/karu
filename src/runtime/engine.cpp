@@ -316,8 +316,7 @@ std::unique_ptr<BatchCore> Engine::submit(std::span<const Request> requests,
                 if (transfer->locator->resolved.backend == Backend::File) {
                     file_queue_.push_back(std::move(transfer));
                     ++files;
-                } else if (backends::cloud_provider(transfer->locator->resolved.backend) !=
-                           nullptr) {
+                } else if (RequestBuilder::needs_credentials(transfer->locator->resolved.backend)) {
                     credential_queue_.push_back(std::move(transfer));
                     ++lookups;
                 } else {
@@ -546,24 +545,22 @@ void Engine::start_transfer(IoLoop& loop, std::unique_ptr<Transfer> transfer,
 
             if (transfer->region_hint.empty())
                 transfer->region_hint = request_builder_.known_region(*transfer->locator);
-            const bool cloud =
-                backends::cloud_provider(transfer->locator->resolved.backend) != nullptr;
-            if (cloud && !transfer->credentials_ready) {
-                finish_transfer(std::move(transfer), KARU_ERR_INVALID,
-                                "internal error: cloud request has no resolved credentials");
-                return;
-            }
+            const bool with_credentials =
+                RequestBuilder::needs_credentials(transfer->locator->resolved.backend);
+            // credential_loop() resolves these transfers before queue_http().
+            assert(!with_credentials || transfer->credentials_ready);
             const std::uint64_t first = transfer->offset + transfer->resumed;
             const std::uint64_t length = transfer->length - transfer->resumed;
             const std::string_view pin = transport::version_pin(*transfer);
             auto request =
-                cloud ? request_builder_.materialize(*transfer->locator, transfer->credentials,
-                                                     first, length, transfer->region_hint, pin)
-                      : request_builder_.prepare(*transfer->locator, first, length,
-                                                 transfer->region_hint, pin);
+                with_credentials
+                    ? request_builder_.materialize(*transfer->locator, transfer->credentials, first,
+                                                   length, transfer->region_hint, pin)
+                    : request_builder_.prepare(*transfer->locator, first, length,
+                                               transfer->region_hint, pin);
             if (!request) {
                 finish_transfer(std::move(transfer), request.error().status,
-                                std::move(request.error().message));
+                                request.error().message);
                 return;
             }
             if (transfer->deadline.expired()) {

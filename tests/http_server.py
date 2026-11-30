@@ -369,6 +369,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/require-secret:variant" and self.headers.get("X-Karu-Secret") != "sentinel":
             self.reply(400, b"missing redirect header")
             return
+        if path.endswith("/require-bearer") and self.headers.get("Authorization") != (
+            "Bearer file-token"
+        ):
+            self.reply(401, b"missing bearer token")
+            return
         if path == "/redirect-ftp":
             self.reply(302, Location="ftp://127.0.0.1:1/object")
             return

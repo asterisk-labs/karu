@@ -208,8 +208,8 @@ Credential chain (`load_azure_credentials`), first match wins:
   `${XDG_CACHE_HOME:-~/.cache}/huggingface/token` (the file `hf auth login` writes).
 - A missing token file means anonymous access. An unreadable one fails with
   `KARU_ERR_CREDENTIALS`. Surrounding whitespace is trimmed.
-- The file is read for every attempt, so logging in or rotating the token affects the next
-  request without a new client.
+- The file is read on a credential worker for every read, never on the I/O thread, so
+  logging in or rotating the token affects the next read without a new client.
 - The token is sent as `Authorization: Bearer` to `HF_ENDPOINT`. Redirects to the CDN are
   followed and libcurl (7.83.0 or newer, which Karu requires) drops the header for the
   other host.

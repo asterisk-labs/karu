@@ -39,11 +39,25 @@ RequestBuilder::prepare(const Locator& locator, std::uint64_t first, std::uint64
     return materialize(locator, *credentials, first, length, region_hint, if_match);
 }
 
+bool RequestBuilder::needs_credentials(Backend backend) noexcept {
+    return backend == Backend::HuggingFace || backends::cloud_provider(backend) != nullptr;
+}
+
 std::expected<ResolvedCredentials, RequestError>
 RequestBuilder::resolve_credentials(const Locator& locator) {
     const Resolved& object = locator.resolved;
-    if (object.backend == Backend::Http || object.backend == Backend::HuggingFace)
+    if (object.backend == Backend::Http)
         return ResolvedCredentials{};
+    if (object.backend == Backend::HuggingFace) {
+        auto token = backends::hugging_face_token(config_, object.canonical_uri);
+        if (!token)
+            return std::unexpected(token.error());
+        if (token->empty())
+            return ResolvedCredentials{};
+        ProviderCredentials credentials;
+        credentials.bearer_token = std::move(*token);
+        return ResolvedCredentials{std::move(credentials)};
+    }
 
     const backends::CloudProvider* provider = backends::cloud_provider(object.backend);
     if (provider == nullptr)
@@ -105,9 +119,11 @@ RequestBuilder::materialize_range(const Locator& locator, const ResolvedCredenti
                                   std::string_view if_match) {
     const Resolved& object = locator.resolved;
     if (object.backend == Backend::Http || object.backend == Backend::HuggingFace) {
+        const std::string_view token =
+            credentials.value ? std::string_view(credentials.value->bearer_token) : "";
         auto prepared = object.backend == Backend::Http
                             ? backends::prepare_http(config_, object, if_match)
-                            : backends::prepare_hugging_face(config_, object, if_match);
+                            : backends::prepare_hugging_face(config_, object, token, if_match);
         if (prepared) {
             prepared->range = std::move(range);
             apply_http_options(config_, *prepared);
