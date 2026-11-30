@@ -260,11 +260,19 @@ void test_s3_request() {
     constexpr std::string_view ready_command = "echo ready";
     constexpr std::string_view noisy_command =
         "for /L %i in (1,1,10000) do @echo 12345678901234567890";
-    constexpr std::string_view failing_command = "exit /B 7";
+    constexpr std::string_view failing_command = "(echo first& echo second) 1>&2 & exit /B 7";
+    // More stderr than a pipe holds, so an undrained pipe would block the helper.
+    constexpr std::string_view chatty_command =
+        "(for /L %i in (1,1,2000) do @echo 12345678901234567890123456789012345678901234567890) "
+        "1>&2 & echo ready";
 #else
     constexpr std::string_view ready_command = "printf ready";
     constexpr std::string_view noisy_command = "while :; do printf 12345678901234567890; done";
-    constexpr std::string_view failing_command = "exit 7";
+    constexpr std::string_view failing_command = "echo first >&2; echo second >&2; exit 7";
+    constexpr std::string_view chatty_command =
+        "i=0; while [ $i -lt 2000 ]; do "
+        "echo 12345678901234567890123456789012345678901234567890 >&2; i=$((i + 1)); done; "
+        "printf ready";
 #endif
     auto ready = os::run_command(ready_command, 1'024, std::chrono::seconds(2));
     OK(ready.has_value());
@@ -278,8 +286,39 @@ void test_s3_request() {
         OK(limited->output_limit_exceeded);
     auto failed = os::run_command(failing_command, 1'024, std::chrono::seconds(2));
     OK(failed.has_value());
-    if (failed)
+    if (failed) {
         EQ(failed->exit_code, 7);
+        OK(failed->output.empty());
+        OK(failed->error_output.starts_with("first"));
+    }
+    karu::backends::AwsProfile failing_profile;
+    failing_profile.values.emplace("credential_process", failing_command);
+    auto refused_helper = karu::backends::credentials_from_aws_profile(failing_profile, "AWS", 10);
+    OK(!refused_helper);
+    if (!refused_helper)
+        EQS(refused_helper.error().message, "AWS credential_process exited with status 7: first");
+    auto chatty = os::run_command(chatty_command, 1'024, std::chrono::seconds(10));
+    OK(chatty.has_value());
+    if (chatty) {
+        EQ(chatty->exit_code, 0);
+        OK(!chatty->timed_out);
+        OK(chatty->output.find("ready") != std::string::npos);
+        EQ(chatty->error_output.size(), std::size_t{1'024});
+    }
+#ifndef _WIN32
+    // A background process keeps stderr open after the helper exits; the helper
+    // still counts as finished.
+    const auto background_start = std::chrono::steady_clock::now();
+    auto backgrounded =
+        os::run_command("sleep 30 >/dev/null & printf ready", 1'024, std::chrono::seconds(10));
+    OK(backgrounded.has_value());
+    if (backgrounded) {
+        OK(!backgrounded->timed_out);
+        EQ(backgrounded->exit_code, 0);
+        EQS(backgrounded->output, "ready");
+    }
+    OK(std::chrono::steady_clock::now() - background_start < std::chrono::seconds(5));
+#endif
 }
 
 void test_managed_headers() {

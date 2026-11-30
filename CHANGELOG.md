@@ -23,7 +23,8 @@ Notable user-visible changes are recorded here.
 - Responses other than 200 and 206 to a range request fail with `KARU_ERR_HTTP`.
   HTTP 501 and 505 are no longer retried.
 - Credential errors name the source and quote the server's error code and description.
-  URLs in quoted text are redacted.
+  A failing `credential_process` reports the first line of its stderr. URLs in quoted
+  text are redacted.
 
 ### Fixed
 
@@ -41,6 +42,8 @@ Notable user-visible changes are recorded here.
 - A 206 body shorter than its `Content-Range` is retried and explained.
 - Clamp token lifetimes from credential servers, read `external_account` files by
   top-level key, and treat an unparsable STS or GCS expiration as an error.
+- On Windows, files Karu opens are no longer inherited by child processes, and a
+  credential helper inherits only its own pipes and stdin.
 
 ## [0.5.1] - 2026-11-29
 
