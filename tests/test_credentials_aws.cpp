@@ -26,14 +26,11 @@ namespace {
 
 using Loaded = std::expected<ProviderCredentials, RequestError>;
 
-// The AWS loader never keeps a reference to the snapshot, so freezing inside
-// the call keeps every case to a single statement.
+// The AWS loader keeps no reference to the snapshot, so a temporary is safe.
 Loaded load(const ConfigBuilder& builder, std::string_view path = "/vsis3/bucket/key") {
     return backends::load_aws_credentials(must_freeze(builder), path);
 }
 
-// Failure assertions take the caller's line: a mismatch must name the case,
-// not this helper.
 void denied(int line, const Loaded& result, std::string_view message) {
     if (result) {
         fail(line, "expected a credential failure, got access key '" + result->access_key_id + "'");
@@ -90,8 +87,7 @@ void direct_keys() {
     OK(complete.set("AWS_ACCESS_KEY_ID", "AKIDIRECT"));
     OK(complete.set("AWS_SECRET_ACCESS_KEY", "secret-direct"));
     OK(complete.set("AWS_SESSION_TOKEN", "token-direct"));
-    // An unroutable container endpoint and a profile that does not exist are
-    // both fatal further down; reaching neither is what proves the keys win.
+    // The container endpoint and the missing profile would both fail further down.
     OK(complete.set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://creds.example.com/creds"));
     OK(complete.set("AWS_PROFILE", "nope"));
     auto direct = load(complete);
@@ -152,8 +148,6 @@ void profile_files() {
     OK(no_config.set("AWS_CONFIG_FILE", absent_config.c_str()));
     denied(__LINE__, load(no_config), "AWS config file does not exist: '" + absent_config + "'");
 
-    // The config file exists and parses first, so reaching the credentials-file
-    // complaint proves the config half did not short-circuit.
     const std::string default_config =
         tree.write("default-config", "[default]\nregion = us-east-1\n");
     const std::string absent_credentials = tree.absent("absent-credentials");
@@ -163,10 +157,8 @@ void profile_files() {
     denied(__LINE__, load(no_credentials),
            "AWS shared credentials file does not exist: '" + absent_credentials + "'");
 
-    // An over-length name is the portable way to make std::filesystem::exists
-    // report an error rather than "missing". Windows maps some long-path
-    // failures onto "not found", so the message is only checked when the stat
-    // actually failed.
+    // An over-length name makes std::filesystem::exists fail. Windows may report
+    // "not found" instead, so the message is only checked when the stat failed.
     const std::string oversized(5000, 'x');
     ConfigBuilder unstattable = empty_builder();
     OK(unstattable.set("AWS_SHARED_CREDENTIALS_FILE", oversized.c_str()));
@@ -186,8 +178,7 @@ void profile_files() {
     OK(oversize.set("AWS_CONFIG_FILE", too_large.c_str()));
     denied(__LINE__, load(oversize), "AWS config: file exceeds 1 MiB");
 
-    // Exactly 1 MiB is still readable; it parses to nothing and the loader
-    // falls through to the anonymous result. This pins the off-by-one.
+    // Exactly 1 MiB is still readable; it parses to nothing, so the result is anonymous.
     const std::string at_limit_path = tree.write("exact-config", std::string(one_mib, 'x'));
     ConfigBuilder at_limit = empty_builder();
     OK(at_limit.set("AWS_CONFIG_FILE", at_limit_path.c_str()));
@@ -197,9 +188,8 @@ void profile_files() {
 void profile_values() {
     SECTION("AWS profile values");
     const TempTree tree("aws_profile_values");
-    // The leading orphan assignment has no section, the two comment forms and
-    // the separator-less line are all dropped, and the upper-case key in the
-    // credentials file has to be folded before it can override the config file.
+    // The orphan, the comments and the separator-less line are dropped; the upper-case
+    // key in the credentials file is folded before it overrides the config file.
     const std::string config_path =
         tree.write("config", "orphan = 1\n; comment\n# another\n[profile work]\n"
                              "region = us-east-2\naws_access_key_id = FROM_CONFIG\n"
@@ -288,8 +278,7 @@ void credential_process_cases() {
     ConfigBuilder helper = empty_builder();
     OK(helper.set("AWS_CONFIG_FILE", ok_config.c_str()));
     auto helped = load(helper);
-    // The helper spells the token "SessionToken", so a success here is also the
-    // proof that aws_json_credentials falls back from "Token".
+    // The helper spells the token "SessionToken", not "Token".
     expect_credentials(__LINE__, helped, "AKIAHELPER", "helper-secret", "helper-token",
                        "ap-south-1");
     if (helped)
@@ -345,9 +334,6 @@ void credential_process_cases() {
 
 void json_documents() {
     SECTION("AWS credential JSON decoding");
-    // aws_json_credentials is the only AWS entry into json_string. The fixture
-    // routes and credential_process helper modes all serve well-formed
-    // documents, so the malformed shapes are exercised here directly.
     const auto shadowed_key = backends::aws_json_credentials(
         R"({"note":"AccessKeyId","AccessKeyId":"AKIAREAL","SecretAccessKey":"s"})");
     EQS(shadowed_key.access_key_id, "AKIAREAL");
@@ -370,8 +356,7 @@ void json_documents() {
     const auto unterminated = backends::aws_json_credentials(R"({"AccessKeyId":"unterminated)");
     EQS(unterminated.access_key_id, "");
 
-    // "Token" must not be matched inside "SessionToken": the needle carries the
-    // leading quote, which is what makes the fallback at line 103 fire.
+    // "Token" must not match inside "SessionToken".
     const auto session_spelling = backends::aws_json_credentials(
         R"({"AccessKeyId":"A","SecretAccessKey":"s","SessionToken":"t"})");
     EQS(session_spelling.session_token, "t");
@@ -427,15 +412,12 @@ void web_identity_failures() {
 
     denied(__LINE__, with_endpoint(fixture_url("/aws/sts/denied")),
            "AWS web identity exchange returned HTTP 403: AccessDenied");
-    // The fixture omits SecretAccessKey, so one response walks both the found
-    // and the missing-open-tag arms of the XML reader.
+    // The fixture omits SecretAccessKey.
     denied(__LINE__, with_endpoint(fixture_url("/aws/sts/incomplete")),
            "AWS web identity response is incomplete");
 
-    // The third arm, a missing close tag, needs a body no fixture route serves.
-    // /_count echoes its `path` query value back inside its JSON reply, which
-    // puts one on the wire without adding a route: AccessKeyId has both tags,
-    // SecretAccessKey has neither, and SessionToken is never closed.
+    // A missing close tag. /_count echoes its `path` query value, which puts this
+    // body on the wire without a new route.
     const std::string unterminated = fixture_url(
         "/_count?path=<AccessKeyId>ASIASTSFIXTURE</AccessKeyId><SessionToken>unterminated");
     denied(__LINE__, with_endpoint(unterminated), "AWS web identity response is incomplete");
@@ -450,9 +432,8 @@ void web_identity_failures() {
 void web_identity_success() {
     SECTION("AWS web identity exchange");
     const TempTree tree("aws_web_identity");
-    // The padded token file pins the trim before form encoding; the role, the
-    // token path, the absent session name and the region all arrive through the
-    // profile fallbacks rather than through options.
+    // The token file is padded; the role, token path and region come from the
+    // profile, and no session name is set.
     const std::string token_path = tree.write("token", "  fixture-token\n");
     const std::string config_path =
         tree.write("config", "[default]\nrole_arn = arn:aws:iam::123456789012:role/karu\n"
@@ -461,9 +442,7 @@ void web_identity_success() {
     ConfigBuilder from_profile = empty_builder();
     OK(from_profile.set("AWS_CONFIG_FILE", config_path.c_str()));
     OK(from_profile.set("AWS_STS_ENDPOINT", fixture_url("/aws/sts/ok").c_str()));
-    // The failure cases above already posted a well-formed AssumeRole form to
-    // this fixture. Without the reset, every contains() below would be
-    // satisfied by one of those and could not fail for this exchange.
+    // The failure cases above posted AssumeRole forms here too.
     reset_fixture_requests(__LINE__);
     auto generated = load(from_profile);
     expect_credentials(__LINE__, generated, "ASIASTSFIXTURE", "sts-secret", "sts-session",
@@ -471,8 +450,6 @@ void web_identity_success() {
     if (generated)
         OK(generated->expires_at > static_cast<std::int64_t>(std::time(nullptr)));
 
-    // Read the fixture log before the explicit-name exchange below. After the
-    // reset it holds exactly this one exchange, so each assertion names it.
     const std::string after_generated = fixture_request_body(__LINE__, "/_requests");
     contains(__LINE__, after_generated, "Action=AssumeRoleWithWebIdentity&Version=2011-06-15");
     lacks(__LINE__, after_generated, "RoleSessionName=karu-test-session");
@@ -515,7 +492,6 @@ void web_identity_success() {
 
     const std::string after_explicit = fixture_request_body(__LINE__, "/_requests");
     contains(__LINE__, after_explicit, "RoleSessionName=karu-test-session");
-    // '+' and '/' in the role ARN have to arrive percent-encoded.
     contains(__LINE__, after_explicit,
              "RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fkaru%2Bslash%2Fpath");
 }
@@ -534,8 +510,7 @@ void container_endpoint_rules() {
     };
 
     rejected(__LINE__, "http://creds.example.com:8080/v2/credentials");
-    // No ':' at all in the authority, and an upper-case host that only matches
-    // the allowlist once it has been lowered - which it still must not.
+    // No port, and an upper-case host that must not match once lowered.
     rejected(__LINE__, "http://LOCALHOST.example.com/creds");
     // Userinfo is rejected inside the URL splitter, before the host allowlist.
     rejected(__LINE__, "http://user:pass@127.0.0.1:8080/creds");
@@ -568,9 +543,8 @@ void container_requests() {
     SECTION("AWS container credentials");
     const TempTree tree("aws_container");
 
-    // https short-circuits the host allowlist. The host is deliberately outside
-    // it, so a transport error - rather than the allowlist message - is what
-    // proves the scheme was enough. Port 9 is never listening.
+    // https skips the host allowlist, so a host outside it fails in transport.
+    // Port 9 is never listening.
     ConfigBuilder secure = empty_builder();
     OK(secure.set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "https://0.0.0.0:9/creds"));
     denied_prefix(__LINE__, load(secure), "credential endpoint: ");
@@ -583,12 +557,8 @@ void container_requests() {
     OK(bracketed.set("AWS_CONTAINER_CREDENTIALS_FULL_URI", ipv6_url.c_str()));
     denied_prefix(__LINE__, load(bracketed), "credential endpoint: ");
 
-    // "LOCALHOST" only reaches the allowlist through lower(), and this is the
-    // one input that makes the host == "localhost" comparison true; every other
-    // accepted case in this file spells the loopback address numerically.
-    // Nothing listens on port 9, and it is refused on both ::1 and 127.0.0.1,
-    // so the failure is immediate however the name resolves - and it must be a
-    // transport error, not the allowlist message.
+    // "LOCALHOST" matches the allowlist only after lowering. Port 9 is refused on
+    // both ::1 and 127.0.0.1, so the failure is immediate however it resolves.
     ConfigBuilder named_loopback = empty_builder();
     OK(named_loopback.set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://LOCALHOST:9/creds"));
     denied_prefix(__LINE__, load(named_loopback), "credential endpoint: ");
@@ -607,9 +577,7 @@ void container_requests() {
     OK(from_file.set("AWS_CONTAINER_CREDENTIALS_FULL_URI",
                      fixture_url("/aws/container/ok").c_str()));
     OK(from_file.set("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", token_path.c_str()));
-    // Each of the two requests is read back on its own. Both send the same
-    // header, so a shared log would let either one satisfy the assertion for
-    // the other and the trim below could regress unnoticed.
+    // Both requests send the same header, so each log is read on its own.
     reset_fixture_requests(__LINE__);
     auto with_token = load(from_file);
     expect_credentials(__LINE__, with_token, "ASIACONTAINER", "container-secret", "container-token",
@@ -631,8 +599,6 @@ void container_requests() {
     reset_fixture_requests(__LINE__);
     expect_credentials(__LINE__, load(direct_token), "ASIACONTAINER", "container-secret",
                        "container-token", "");
-    // A direct token is never trimmed, so this one proves the header survived
-    // the round trip rather than that trim() ran.
     contains(__LINE__, fixture_request_body(__LINE__, "/_requests"),
              "\"authorization\": \"Bearer fixture-token\"");
 
@@ -690,9 +656,7 @@ void container_requests() {
 
 void instance_metadata_gate() {
     SECTION("AWS instance metadata gate");
-    // The anonymous path the S3 backend relies on. The elapsed-time assertion
-    // is the guard against a future change quietly probing 169.254.169.254
-    // from the unit suite.
+    // The elapsed-time check catches a change that would probe 169.254.169.254.
     const ConfigBuilder nothing = empty_builder();
     const auto started = std::chrono::steady_clock::now();
     auto anonymous = load(nothing);
@@ -704,9 +668,7 @@ void instance_metadata_gate() {
     }
     OK(elapsed < std::chrono::seconds(1));
 
-    // Every spelling option_is_true accepts, paired with both ends of the
-    // metadata timeout range. AWS_EC2_METADATA_DISABLED=NO is deliberately
-    // absent: it would open the gate and really dial the link-local address.
+    // AWS_EC2_METADATA_DISABLED=NO is absent: it would dial the link-local address.
     const char* const disabled[] = {"YES", "true", "ON", "1"};
     const char* const timeouts[] = {"60", "1"};
     for (const char* value : disabled) {
@@ -720,10 +682,8 @@ void instance_metadata_gate() {
         }
     }
 
-    // When every source comes up empty, the error says what each one found.
-    // The metadata requests go through the loopback fixture as a proxy, and
-    // the proxy variables are cleared so that NO_PROXY cannot send them to
-    // the real link-local address.
+    // The metadata requests go through the fixture as a proxy; NO_PROXY is cleared
+    // so they cannot reach the real link-local address.
     const ScopedEnvironment lower_bypass{"no_proxy", nullptr};
     const ScopedEnvironment upper_bypass{"NO_PROXY", nullptr};
     ConfigBuilder metadata = empty_builder();
@@ -738,11 +698,8 @@ void instance_metadata_gate() {
 void web_identity_token_path_expansion() {
     SECTION("AWS web identity token path expansion");
     const TempTree tree("aws_tilde");
-    // This is the only case that needs ConfigBuilder(true), because it is the
-    // only builder that fills home_directory_. The entire option table is unset
-    // first, plus the two directory variables the builder also reads, so no
-    // exported value can reach the snapshot; every override is constructed
-    // before the builder, which samples the environment in its constructor.
+    // Only ConfigBuilder(true) fills the home directory. It samples the environment
+    // in its constructor, so every option it reads is unset before it is built.
     std::vector<std::unique_ptr<ScopedEnvironment>> overrides;
     config_options::for_each_environment([&](const char* name) {
         overrides.push_back(std::make_unique<ScopedEnvironment>(name, nullptr));

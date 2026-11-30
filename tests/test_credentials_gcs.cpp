@@ -31,9 +31,6 @@ Loaded load(const ConfigBuilder& builder) {
     return backends::load_gcs_credentials(must_freeze(builder), OBJECT_PATH);
 }
 
-// A failure is only interesting if the status and the wording both match: the
-// loader has a dozen distinct messages and they are how a user tells the ADC
-// arm apart from the private-key arm.
 void check_error(int line, const Loaded& result, std::string_view expected) {
     ++checks;
     if (result) {
@@ -66,11 +63,8 @@ void check_error_prefix(int line, const Loaded& result, std::string_view expecte
     }
 }
 
-// Token lifetimes are computed from the clock inside the loader, and the
-// fixture's own timestamps from the clock inside the server, so both can only
-// land at or AFTER the second the case sampled. The window is one-sided on
-// purpose: an expiry that comes back earlier than `expected` means the lifetime
-// itself was wrong, never that a second ticked over.
+// Expiries come from clocks read after the case samples its own, so the window
+// is one-sided: an earlier expiry means a wrong lifetime.
 void check_expiry(int line, std::int64_t actual, std::int64_t expected) {
     ++checks;
     if (actual < expected || actual > expected + 5) {
@@ -92,19 +86,15 @@ void check_empty(int line, const Loaded& result) {
     }
 }
 
-// How many times the fixture has served a route. Cases that must prove a
-// request never left the process read this before and after, which stays
-// correct however the suites are ordered.
+// How many times the fixture has served a route, compared before and after a load.
 std::int64_t route_hits(std::string_view route) {
     return backends::json_integer(fixture_request_body(__LINE__, concat("/_count?path=", route)),
                                   "hits")
         .value_or(-1);
 }
 
-// The baseline for a "this route was never hit" assertion. route_hits() reports
-// -1 when the counter itself cannot be read, and a bare EQ would then compare
-// -1 with -1 and pass without the loader ever having been exercised, so the
-// baseline is checked for plausibility before it is trusted.
+// route_hits() reports -1 when the counter cannot be read, and -1 == -1 would
+// pass a "never hit" check, so the baseline itself is checked.
 std::int64_t route_baseline(int line, std::string_view route) {
     ++checks;
     const std::int64_t hits = route_hits(route);
@@ -113,14 +103,8 @@ std::int64_t route_baseline(int line, std::string_view route) {
     return hits;
 }
 
-// ConfigBuilder(true) is the only spelling that populates home_directory_ and
-// app_data_directory_, and on the way past it slurps every Karu option out of
-// the real environment. Clearing all of them first keeps the one
-// environment-reading case as hermetic as the rest: a developer's own
-// AWS_PROFILE cannot colour the snapshot, and a stray GCS_METADATA_DISABLED=maybe
-// cannot make freeze() reject it and fail the case for an unrelated reason.
-// Listing the names by hand would go stale the moment an option is added, so the
-// table the builder itself reads is the one that is walked.
+// ConfigBuilder(true) reads every Karu option from the real environment. Walking
+// the option table clears them all and stays current as options are added.
 class ScrubbedOptionEnvironment {
   public:
     ScrubbedOptionEnvironment() {
@@ -158,8 +142,7 @@ std::vector<std::string> split_on(std::string_view text, char separator) {
     }
 }
 
-// The library only ever encodes base64url; reading a JWT back apart is the one
-// way to prove what json_escape put in the claims.
+// The library only encodes base64url, so the test decodes the JWT itself.
 std::string base64url_decode(std::string_view text) {
     constexpr std::string_view alphabet =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -180,9 +163,8 @@ std::string base64url_decode(std::string_view text) {
     return result;
 }
 
-// Ed25519 loads cleanly through PEM_read_bio_PrivateKey and is then rejected by
-// EVP_DigestSignInit with EVP_sha256(), which is the only hermetic way to reach
-// the signer-initialisation arm of rsa_sha256.
+// Ed25519 loads through PEM_read_bio_PrivateKey and is then rejected by
+// EVP_DigestSignInit with EVP_sha256().
 std::string ed25519_key_pem() {
     std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> context(
         EVP_PKEY_CTX_new_id(EVP_PKEY_ED25519, nullptr), EVP_PKEY_CTX_free);
@@ -204,9 +186,8 @@ std::string ed25519_key_pem() {
     return std::string(data, static_cast<std::size_t>(size));
 }
 
-// Writes the test key the way a real service-account JSON carries it, then
-// mangles every line break into a CR plus a literal backslash-n. json_string
-// turns that back into CR + "\\n" and normalize_pem has to undo both.
+// Every line break becomes a CR plus a literal backslash-n; json_string turns
+// that back into CR + "\\n" and normalize_pem has to undo both.
 std::string mangled_private_key() {
     std::string result;
     for (const char character : test_private_key_pem()) {
@@ -249,9 +230,6 @@ std::string exchange_body(std::string_view subject_token) {
 void direct_option_cases() {
     SECTION("GCS direct options");
 
-    // The HMAC pair is set alongside the bearer token to prove the token
-    // returns before the HMAC block ever runs, while still travelling in the
-    // same struct.
     auto token_builder = empty_builder();
     OK(token_builder.set("GCS_ACCESS_TOKEN", "direct-bearer"));
     OK(token_builder.set("GCS_HMAC_ACCESS_KEY_ID", "GOOG1"));
@@ -286,8 +264,6 @@ void direct_option_cases() {
         EQS(hmac->bearer_token, "");
     }
 
-    // Half a pair is a configuration mistake, and the message carries the
-    // requested path verbatim so the user can see which rule produced it.
     const std::string half_message =
         std::string(OBJECT_PATH) + ": GCS HMAC access key and secret must be set together";
     auto key_only = empty_builder();
@@ -297,9 +273,8 @@ void direct_option_cases() {
     OK(secret_only.set("GCS_HMAC_SECRET_ACCESS_KEY", "hmac-secret"));
     check_error(__LINE__, load(secret_only), half_message);
 
-    // The refresh-token shortcut hands gcs_authorized_user an empty document,
-    // so an incomplete triple fails before the hardcoded Google endpoint is
-    // contacted. A complete one would leave the machine, so it is not tested.
+    // An incomplete triple fails before Google's endpoint is contacted; a
+    // complete one would leave the machine, so it is not tested.
     auto refresh_only = empty_builder();
     OK(refresh_only.set("GCS_REFRESH_TOKEN", "refresh-only"));
     check_error(__LINE__, load(refresh_only), "GCS authorized_user credentials are incomplete");
@@ -353,8 +328,8 @@ void service_account_cases() {
     TempTree tree("gcs_service_account");
     const std::string token_uri = fixture_url("/oauth/ok");
 
-    // One double quote, one backslash, one newline, one carriage return and one
-    // tab, so every arm of json_escape runs while the claims are assembled.
+    // A quote, a backslash, a newline, a CR and a tab: every character json_escape
+    // rewrites.
     const std::string scope = "scope\"with\\specials\n\r\t";
     const std::string escaped_scope = "scope\\\"with\\\\specials\\n\\r\\t";
 
@@ -419,18 +394,14 @@ void service_account_cases() {
     OK(no_email_builder.set("GOOGLE_APPLICATION_CREDENTIALS", no_email.c_str()));
     check_error(__LINE__, load(no_email_builder), "GCS service_account JSON is incomplete");
 
-    // Present but empty gets past the optional check and is rejected one level
-    // down, with no token_uri in the document so the hardcoded default is the
-    // value that is carried there.
+    // Present but empty, with no token_uri, so the hardcoded default is never
+    // contacted.
     const std::string empty_email = tree.write(
         "empty_email.json", R"({"type":"service_account","client_email":"","private_key":"x"})");
     auto empty_email_builder = empty_builder();
     OK(empty_email_builder.set("GOOGLE_APPLICATION_CREDENTIALS", empty_email.c_str()));
     check_error(__LINE__, load(empty_email_builder), "GCS service_account JSON is incomplete");
 
-    // The mirror of the case above, so both operands of the emptiness check one
-    // level down are taken: here the email survives and the key is the half that
-    // is present but empty.
     const std::string empty_key = tree.write(
         "empty_key.json",
         R"({"type":"service_account","client_email":"svc@fixture.test","private_key":""})");
@@ -466,8 +437,7 @@ void authorized_user_cases() {
     SECTION("GCS authorized user");
     TempTree tree("gcs_authorized_user");
 
-    // GCS_CLIENT_ID outranks the JSON while the secret and refresh token fall
-    // back to it, so one request proves both sides of the precedence.
+    // GCS_CLIENT_ID outranks the JSON; the secret and refresh token fall back to it.
     const std::string fixture =
         tree.write("adc.json", authorized_user_json(fixture_url("/oauth/ok")));
     auto builder = empty_builder();
@@ -514,11 +484,8 @@ void authorized_user_cases() {
     check_error(__LINE__, load(empty_response_builder),
                 "GCS authorized_user token request response has no access_token");
 
-    // The remaining two operands of the completeness check. The refresh-token
-    // shortcut case only ever takes the client_id one, so without these a
-    // document that is missing just its secret, or just its refresh token, would
-    // be exchanged with an empty field rather than refused. Both fail before any
-    // socket is opened, which is what the untouched hit count records.
+    // A document missing only its secret, or only its refresh token, is refused
+    // before any request.
     const std::string token_uri = fixture_url("/oauth/ok");
     const std::int64_t hits_before = route_baseline(__LINE__, "/oauth/ok");
     const std::string no_secret =
@@ -548,8 +515,7 @@ void external_account_subject_cases() {
     const std::string subject_path = json_path(tree.write("subject.txt", "  file-subject-token\n"));
     const std::string file_source = concat(R"("file":")", subject_path, "\"");
 
-    // Each of the three operands of the completeness check, with no token_url
-    // in the document so the hardcoded STS default is never contacted.
+    // No token_url in these documents, so the hardcoded STS default is never contacted.
     constexpr std::string_view incomplete = "GCS external_account credential_source is incomplete";
     const std::string absent_source =
         concat(R"("file":")", json_path(tree.absent("token.txt")), "\"");
@@ -795,8 +761,7 @@ void external_account_impersonation_cases() {
                                      file_source));
     };
 
-    // The scope reaches the impersonation body through json_escape, so it
-    // carries a quote and a backslash to prove the escaping happens here too.
+    // The quote and backslash in the scope must be escaped in the JSON body.
     const std::string scope = "imp\"scope\\value";
     const std::string ok_fixture =
         impersonation_fixture("ok.json", fixture_url("/gcs/impersonate/ok"));
@@ -810,9 +775,8 @@ void external_account_impersonation_cases() {
     OK(impersonated.has_value());
     if (impersonated) {
         EQS(impersonated->bearer_token, "impersonated-token");
-        // The expiry comes from the RFC 3339 expireTime, not from a lifetime.
-        // The fixture stamps it from its own clock, which cannot run behind the
-        // one this case just sampled, so the floor is exactly before + 3600.
+        // The expiry comes from expireTime, stamped by the fixture's clock, which
+        // cannot run behind this case's.
         OK(impersonated->expires_at > before);
         check_expiry(__LINE__, impersonated->expires_at, before + 3600);
     }
@@ -846,8 +810,7 @@ void external_account_impersonation_cases() {
     check_error(__LINE__, load(bad_expiry_builder),
                 "GCS impersonation expireTime is not an ISO 8601 time");
 
-    // A 200 with no token and a 200 that is already expired are the same
-    // failure, one for each operand of the check.
+    // A 200 with no token and a 200 already expired are the same failure.
     const std::string no_token =
         impersonation_fixture("no_token.json", fixture_url("/gcs/impersonate/no-token"));
     auto no_token_builder = empty_builder();
@@ -860,11 +823,7 @@ void external_account_impersonation_cases() {
     OK(expired_builder.set("GOOGLE_APPLICATION_CREDENTIALS", expired.c_str()));
     check_error(__LINE__, load(expired_builder), "GCS impersonation response has no token");
 
-    // Pointing the impersonation call at the OAuth route answers 200 with a
-    // document carrying neither accessToken nor expireTime. This pins the
-    // message for a 200 of the wrong shape, and the hit count proves the
-    // impersonation POST was really made rather than the load having failed
-    // earlier in the exchange.
+    // The OAuth route answers 200 with neither accessToken nor expireTime.
     const std::string unparsable = impersonation_fixture("unparsable.json", token_url);
     auto unparsable_builder = empty_builder();
     OK(unparsable_builder.set("GOOGLE_APPLICATION_CREDENTIALS", unparsable.c_str()));
@@ -907,10 +866,8 @@ void cloud_sdk_cases() {
     OK(missing_builder.set("CLOUDSDK_CONFIG", empty_directory.c_str()));
     check_empty(__LINE__, load(missing_builder));
 
-    // The gcloud default path is derived from the home directory, which only an
-    // environment-reading builder has. Asserting the path itself keeps the case
-    // hermetic: calling the loader here would reach the real metadata server if
-    // the platform looked somewhere this tree does not cover.
+    // Only the path is asserted: calling the loader could reach the real metadata
+    // server if the platform looked outside this tree.
     TempTree home("gcs_home");
     const ScrubbedOptionEnvironment scrubbed;
     const ScopedEnvironment home_variable("HOME", home.root().c_str());
@@ -962,9 +919,8 @@ void private_key_option_cases() {
     OK(key_only.set("GCS_PRIVATE_KEY", test_private_key_pem().c_str()));
     check_error(__LINE__, load(key_only), together);
 
-    // Literal backslash-n sequences in the file exercise normalize_pem on this
-    // path too. The key is deliberately unparseable: a valid one here would
-    // sign an assertion for the hardcoded Google token endpoint.
+    // The key is unparseable on purpose: a valid one would sign an assertion for
+    // the hardcoded Google token endpoint.
     const std::string invalid = tree.write(
         "bad.pem", "-----BEGIN PRIVATE KEY-----\\nnot-a-key\\n-----END PRIVATE KEY-----\\n");
     auto invalid_builder = empty_builder();
@@ -976,9 +932,8 @@ void private_key_option_cases() {
 void metadata_cases() {
     SECTION("GCS metadata service");
 
-    // With an environment-free builder the metadata block is reachable only
-    // because GCS_METADATA_ENDPOINT is set, which is also what turns the
-    // endpoint's failures into errors instead of anonymous access.
+    // GCS_METADATA_ENDPOINT makes the metadata block reachable here and turns its
+    // failures into errors instead of anonymous access.
     auto builder = empty_builder();
     OK(builder.set("GCS_METADATA_ENDPOINT", fixture_url("/gcs/metadata/ok").c_str()));
     reset_fixture_requests(__LINE__);

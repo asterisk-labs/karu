@@ -168,10 +168,8 @@ void redirect_origin_validation() {
 }
 
 void negotiated_http_versions() {
-    // Every KARU_HTTP_VERSION spelling has to reach libcurl. Only the automatic
-    // and 1.1 settings are guaranteed to work: a libcurl built without HTTP/2 —
-    // which is what vcpkg installs by default on the Windows job — rejects the
-    // HTTP/2 constants at setopt time with CURLE_UNSUPPORTED_PROTOCOL.
+    // Only AUTO and 1.1 always work: libcurl without HTTP/2, as vcpkg builds it
+    // for the Windows job, rejects the HTTP/2 constants at setopt time.
     for (const char* version : {"AUTO", "1.1"}) {
         const auto client = make_client({{"KARU_HTTP_VERSION", version}});
         auto object = karu::Object::parse(fixture_url("/range")).value();

@@ -1,12 +1,7 @@
 // Azure credential discovery and the Source Cooperative profile loader.
 //
-// The loopback fixture serves a fixed route table, so a case that needs to see
-// the URL Azure built, the form it posted or the header it attached reads the
-// fixture's own request log instead of an echo route. Two Azure entry points
-// hardcode a live address (login.microsoftonline.com for the OAuth authority
-// and 169.254.169.254 for IMDS); every case below either pins the authority to
-// loopback or routes the IMDS probe through a loopback proxy, so a regression
-// fails offline instead of dialling a real endpoint.
+// login.microsoftonline.com and 169.254.169.254 are hardcoded; every case pins
+// the authority to loopback or routes the IMDS probe through a loopback proxy.
 #include "backends/azure_credentials.hpp"
 #include "backends/credentials.hpp"
 #include "backends/source_credentials.hpp"
@@ -88,9 +83,8 @@ std::int64_t now_seconds() {
     return static_cast<std::int64_t>(std::time(nullptr));
 }
 
-// Entries are json.dumps output, so quoting the whole field value anchors both
-// ends of the match: a stray extra path segment or form parameter cannot slip
-// past a substring search.
+// Log entries are json.dumps output, so quoting the whole value anchors both
+// ends of the match.
 std::string logged_path(std::string_view value) {
     return "\"path\": \"" + std::string(value) + "\"";
 }
@@ -111,21 +105,14 @@ void expect_not_logged(int line, const std::string& log, std::string_view needle
         fail(line, "the fixture saw " + std::string(needle) + " and should not have");
 }
 
-// load_azure_credentials builds "<authority>/<tenant>/oauth2/v2.0/token", which
-// is not a route the fixture serves. Ending the authority in a query parameter
-// moves the tenant segment into the query, so the path still resolves and the
-// log still shows exactly what was built.
+// The fixture has no "<authority>/<tenant>/oauth2/v2.0/token" route; a trailing
+// query parameter moves the tenant into the query so the path still resolves.
 std::string oauth_authority(std::string_view route) {
     return fixture_url(route) + "?authority=";
 }
 
-// libcurl reads these straight from the environment whenever CURLOPT_PROXY is
-// not set, and it applies them to loopback URLs as well - it has no implicit
-// localhost bypass. A developer or CI image with a proxy exported would
-// therefore push every fixture request, including the fabricated Azure client
-// secrets in the OAuth bodies, at that proxy, stall on it instead of on
-// loopback, and let the default IMDS probe escape to the real link-local
-// address. The whole suite runs with them hidden.
+// libcurl applies these to loopback URLs too when CURLOPT_PROXY is unset, so an
+// exported proxy would receive fixture requests and the default IMDS probe.
 inline constexpr std::array<const char*, 8> proxy_environment_names{
     "no_proxy",    "NO_PROXY",    "http_proxy", "HTTP_PROXY",
     "https_proxy", "HTTPS_PROXY", "all_proxy",  "ALL_PROXY"};
@@ -144,11 +131,8 @@ class HiddenProxyEnvironment {
     std::vector<std::unique_ptr<ScopedEnvironment>> entries_;
 };
 
-// ConfigBuilder(true) snapshots every name in config_options, so the three
-// cases that need the environment layer have to hide all of them first: a stray
-// KARU_HTTP_VERSION or CURL_CA_BUNDLE would change the transport under test,
-// and a developer's no_proxy entry would let the default IMDS probe escape the
-// loopback proxy and reach the real link-local address.
+// ConfigBuilder(true) snapshots every name in config_options; a stray
+// KARU_HTTP_VERSION or CURL_CA_BUNDLE would change the transport under test.
 class ScrubbedEnvironment : public HiddenProxyEnvironment {
   public:
     ScrubbedEnvironment() {
@@ -168,9 +152,8 @@ class ScrubbedEnvironment : public HiddenProxyEnvironment {
 void azure_direct_credentials() {
     SECTION("azure direct credentials");
 
-    // A connection string short-circuits everything else. The unreachable
-    // identity endpoint is the assertion: if the early return regressed, the
-    // call would fail instead of succeeding.
+    // A connection string short-circuits everything else; the closed identity
+    // endpoint would fail otherwise.
     {
         const auto config =
             frozen({{"AZURE_STORAGE_CONNECTION_STRING",
@@ -231,14 +214,8 @@ void azure_direct_credentials() {
         }
     }
 
-    // The gate that keeps an empty configuration from ever touching IMDS.
-    // These two are the only cases whose correct behaviour is "no request at
-    // all" on the IMDS path, so a regression of that gate would dial the
-    // hardcoded 169.254.169.254 for real: a one second connect stall on a
-    // developer machine, and live credentials on an Azure VM. The closed
-    // loopback proxy is the offline guard, exactly as the unreachable identity
-    // endpoint is above; it cannot change the outcome when the gate holds,
-    // because no request is made.
+    // An empty configuration never touches IMDS. The closed proxy keeps a
+    // regression from dialling the real 169.254.169.254.
     {
         const auto config = frozen({{"KARU_HTTP_PROXY", "http://127.0.0.1:9"}});
         auto credentials = backends::load_azure_credentials(config, azure_path);
@@ -267,9 +244,7 @@ void azure_direct_credentials() {
 void azure_service_principal() {
     SECTION("azure service principal");
 
-    // The whole client-secret grant: the trailing slash trimmed off the
-    // authority, the form-encoded tenant in the URL, the parameter order and
-    // encoding of the body, and the Content-Type oauth_token appends.
+    // The trailing slash on the authority is trimmed.
     {
         reset_fixture_requests(__LINE__);
         const auto config = frozen({{"AZURE_TENANT_ID", "sp/one"},
@@ -284,8 +259,7 @@ void azure_service_principal() {
             expect_expiry_near(__LINE__, credentials->expires_at, now_seconds() + 3600);
         }
         const std::string log = fixture_request_body(__LINE__, "/_requests");
-        // The tenant carries a slash, so the %2F is what proves form_encode was
-        // applied to it: an unencoded "sp/one" would still reach this route.
+        // An unencoded "sp/one" would reach this route too, so the %2F is checked.
         expect_logged(__LINE__, log,
                       logged_path("/oauth/ok?authority=/sp%2Fone/oauth2/v2.0/token"));
         expect_logged(__LINE__, log,
@@ -310,10 +284,8 @@ void azure_service_principal() {
         }
     }
 
-    // A response with no expires_in falls back to an hour. This is the only
-    // fixture route that answers 200 with a token and no lifetime; it belongs
-    // to the GCS metadata family but the OAuth reader only looks at the two
-    // fields, so it is the one way to reach the fallback.
+    // No expires_in falls back to an hour. This GCS metadata route is the only
+    // one that answers 200 with a token and no lifetime.
     {
         const auto config =
             frozen({{"AZURE_TENANT_ID", "no-lifetime"},
@@ -410,8 +382,7 @@ void azure_federated_token_file_errors() {
                        "Azure federated token: cannot open '" + missing + "'");
     }
 
-    // One byte over the one MiB reader cap. The tree deletes the file with
-    // itself, so nothing large outlives the case.
+    // One byte over the 1 MiB reader cap.
     {
         const std::string huge = tree.write("huge.jwt", std::string((1u << 20) + 1, 'a'));
         const auto config = frozen({{"AZURE_TENANT_ID", "tenant"},
@@ -496,9 +467,8 @@ void azure_app_service_identity() {
         expect_not_logged(__LINE__, log, "x-identity-header");
     }
 
-    // A tenant and client with no secret and no federated file is not a service
-    // principal: it falls through to managed identity, and the client ID
-    // becomes the selector. The closed authority keeps a regression offline.
+    // A tenant and client with no secret fall through to managed identity, with
+    // the client ID as selector. The closed authority keeps a regression offline.
     {
         reset_fixture_requests(__LINE__);
         const auto config = frozen({{"AZURE_TENANT_ID", "tenant"},
@@ -558,7 +528,8 @@ void azure_app_service_identity() {
     {
         const auto config = frozen({{"IDENTITY_ENDPOINT", fixture_url("/azure/identity/denied")}});
         expect_failure(__LINE__, backends::load_azure_credentials(config, azure_path),
-                       KARU_ERR_CREDENTIALS, "Azure App Service identity returned HTTP 403: identity denied");
+                       KARU_ERR_CREDENTIALS,
+                       "Azure App Service identity returned HTTP 403: identity denied");
     }
 
     {
@@ -625,7 +596,8 @@ void azure_imds_endpoint() {
     {
         const auto config = frozen({{"IMDS_ENDPOINT", fixture_url("/azure/identity/denied")}});
         expect_failure(__LINE__, backends::load_azure_credentials(config, azure_path),
-                       KARU_ERR_CREDENTIALS, "Azure managed identity endpoint returned HTTP 403: identity denied");
+                       KARU_ERR_CREDENTIALS,
+                       "Azure managed identity endpoint returned HTTP 403: identity denied");
     }
 
     {
@@ -639,11 +611,8 @@ void azure_imds_endpoint() {
 void azure_default_imds_endpoint() {
     SECTION("azure default imds endpoint");
 
-    // The default endpoint is the hardcoded link-local address, which no test
-    // may contact. Pointing CURLOPT_PROXY at loopback means libcurl never
-    // resolves or reaches 169.254.169.254, and discover_default_credentials
-    // needs the environment layer, hence ConfigBuilder(true) over a scrubbed
-    // environment.
+    // A loopback CURLOPT_PROXY keeps libcurl off 169.254.169.254. The default
+    // probe needs the environment layer, hence ConfigBuilder(true).
     const auto probe_through_proxy = [](const std::string& proxy) {
         ScrubbedEnvironment environment;
         ConfigBuilder builder(true);
@@ -771,9 +740,8 @@ void source_profile_files() {
                        "did not provide credentials");
     }
 
-    // The two files merge, with the shared credentials file winning. The config
-    // file names the section "profile team" while the credentials file names it
-    // "team", and the leading junk lines exercise the parser's skip arms.
+    // The shared credentials file wins the merge. The config file names the
+    // section "profile team", the credentials file "team".
     {
         const std::string config_file =
             tree.write("merge_config.ini", "orphan_key = ignored\n"
@@ -828,8 +796,7 @@ void source_profile_shapes() {
     TempTree tree("source_shapes");
     const std::string config_file = tree.write("config.ini", "");
 
-    // Each profile shape karu deliberately does not implement, and each half of
-    // the two conditions that reject them.
+    // Profile shapes karu deliberately does not implement.
     const auto rejected = [&](int line, std::string_view body, std::string_view message) {
         const std::string credentials_file = tree.write("credentials.ini", body);
         const auto config = frozen({{"SOURCE_CONFIG_FILE", config_file},
@@ -846,8 +813,6 @@ void source_profile_shapes() {
              "[source-coop]\nrole_arn = arn:aws:iam::123456789012:role/example\n"
              "source_profile = base\n",
              assume_role);
-    // role_arn and source_profile together only ever take the first arm of the
-    // three-way ||, so source_profile needs its own profile to be tested at all.
     rejected(__LINE__, "[source-coop]\nsource_profile = base\n", assume_role);
     rejected(__LINE__, "[source-coop]\nweb_identity_token_file = token.jwt\n", assume_role);
     rejected(__LINE__, "[source-coop]\nsso_session = corp\n", identity_center);
@@ -877,8 +842,7 @@ void source_credential_process() {
         return backends::load_source_credentials(config, source_path);
     };
 
-    // The helper reports its session token in the SessionToken field, which is
-    // the fallback the Token field takes precedence over.
+    // The helper spells the token "SessionToken", not "Token".
     {
         auto credentials = with_helper("ok");
         OK(credentials.has_value());
@@ -903,10 +867,8 @@ void source_credential_process() {
 void source_default_profile_paths() {
     SECTION("source default profile paths");
 
-    // With no file options set the loader falls back to ~/.aws. Only the
-    // environment layer populates the home directory, so this is the one source
-    // case that needs ConfigBuilder(true) - over a scrubbed environment and a
-    // home directory inside the temporary tree.
+    // With no file options set the loader falls back to ~/.aws, and only
+    // ConfigBuilder(true) knows the home directory.
     TempTree tree("source_home");
     const std::string home = tree.absent("home");
     static_cast<void>(tree.write(

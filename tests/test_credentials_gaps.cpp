@@ -1,6 +1,5 @@
-// Branches the per-provider suites could not reach on their own, because each
-// needs a response shape or a helper behaviour that only the fixture can
-// produce, plus the null-argument contract of the C accessors.
+// Fixture response shapes and helper modes the provider suites do not use, plus
+// the null-argument contract of the C accessors.
 #include "backends/aws_profile.hpp"
 #include "backends/contract.hpp"
 #include "backends/credentials.hpp"
@@ -42,9 +41,7 @@ void null_accessors() {
 }
 
 void oauth_response_shapes() {
-    // A 200 whose access_token is present but empty is not a credential. The
-    // provider suites cannot ask for this shape, because the token endpoint they
-    // reach is fixed by the provider's own URL construction.
+    // A 200 whose access_token is present but empty is not a credential.
     auto empty = backends::oauth_token("test token request", fixture_url("/oauth/empty-token"),
                                        "grant_type=none");
     OK(!empty.has_value());
@@ -76,8 +73,7 @@ void oversized_credential_response() {
 }
 
 void container_reply_without_secret() {
-    // A container reply carrying only an access key is incomplete. The other
-    // two disjuncts of that check already have fixtures; this is the third.
+    // A container reply carrying only an access key is incomplete.
     ConfigBuilder builder(false);
     OK(builder
            .set("AWS_CONTAINER_CREDENTIALS_FULL_URI",
@@ -109,8 +105,7 @@ void unterminated_sts_element() {
 }
 
 void credential_process_without_access_key() {
-    // The helper prints a secret and no key. Both halves of the completeness
-    // check have to reject, not just the missing-secret half.
+    // The helper prints a secret and no key.
     TempTree tree("gaps-process");
     const std::string credentials = tree.write(
         "credentials",

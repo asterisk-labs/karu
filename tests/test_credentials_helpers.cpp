@@ -1,8 +1,5 @@
-// Direct coverage for the helpers every credential backend shares:
-// src/backends/credentials.cpp and the provider-independent half of
-// src/backends/aws_profile.cpp. Everything here is declared in a header, so the
-// cases call the helpers straight rather than driving a provider - that keeps
-// the assertions on the helper's own contract instead of a backend's.
+// The helpers every credential backend shares: src/backends/credentials.cpp and
+// the provider-independent half of src/backends/aws_profile.cpp.
 #include "backends/aws_profile.hpp"
 #include "backends/credentials.hpp"
 #include "credential_support.hpp"
@@ -23,9 +20,6 @@ namespace karu::test {
 namespace {
 
 using backends::Header;
-
-// Assertion helpers. The suite checks hundreds of small outcomes, and a bare
-// OK() on an expected<> reports nothing useful when it fails.
 
 template <typename Value>
 void expect_error(int line, const std::expected<Value, RequestError>& result, karu_status status,
@@ -102,9 +96,8 @@ std::int64_t now_seconds() {
     return static_cast<std::int64_t>(std::time(nullptr));
 }
 
-// libcurl honours http_proxy/HTTP_PROXY/all_proxy/ALL_PROXY by default, so a
-// developer or CI machine with a proxy configured would route loopback traffic
-// off-box. That breaks hermeticity, not just determinism.
+// libcurl honours http_proxy and all_proxy by default, so a machine with a proxy
+// configured would route loopback traffic off-box.
 struct DirectTransport {
     ScopedEnvironment lower_http{"http_proxy", nullptr};
     ScopedEnvironment upper_http{"HTTP_PROXY", nullptr};
@@ -152,9 +145,8 @@ void test_file_helpers() {
     if (empty_exists)
         OK(!*empty_exists);
 
-    // A path far past NAME_MAX makes std::filesystem::exists set an error_code
-    // on POSIX. The MS STL may instead report "not found" with a cleared code,
-    // so only the POSIX spelling is pinned here.
+    // A path far past NAME_MAX sets an error_code on POSIX; the MS STL may report
+    // "not found" instead, so only the POSIX message is pinned.
     const std::string oversized_path(5000, 'x');
     auto inspected = backends::path_exists(oversized_path, "AWS config file");
     OK(!inspected.has_value() || *inspected == false);
@@ -167,8 +159,7 @@ void test_file_helpers() {
     expect_error(__LINE__, unopenable, KARU_ERR_CREDENTIALS,
                  "AWS config: cannot open '" + missing + "'");
 
-    // 4096-byte chunks make 1 MiB exactly 256 reads, so both sides of the cap
-    // are real boundaries rather than round numbers.
+    // 1 MiB is exactly 256 reads of 4096 bytes, so the cap falls on a chunk boundary.
     const std::string exact = tree.write("exact.bin", std::string(1u << 20, 'a'));
     auto at_limit = backends::read_text_file(exact, "blob");
     OK(at_limit.has_value());
@@ -246,8 +237,6 @@ void test_json_scanner() {
     expect_number(__LINE__, backends::json_integer(R"({"n":"900"})", "n"), 900);
     expect_number(__LINE__, backends::json_integer(R"({"n":"-17"})", "n"), -17);
     expect_number(__LINE__, backends::json_integer(R"({"n":"4294967296"})", "n"), 4'294'967'296);
-    // A quoted value with trailing junk fails the whole-string guard and then
-    // fails again in the unquoted scan, which sees the opening quote.
     expect_no_number(__LINE__, backends::json_integer(R"({"n":"42x"})", "n"));
     expect_no_number(__LINE__, backends::json_integer(R"({"n":"abc"})", "n"));
 
@@ -308,12 +297,8 @@ void test_time_and_range_helpers() {
     OK(!backends::iso8601_epoch("2035-01-02 03:04:05"));
     OK(!backends::iso8601_epoch("2035-01-02X03:04:05"));
     OK(!backends::iso8601_epoch("garbage-but-exactly-19c"));
-    // A date with no time at all ("2035-01-02") is NOT asserted here, and must
-    // not be: std::get_time hits end-of-input while looking for the literal 'T'
-    // and the standard leaves it open whether that sets failbit. libc++ does not
-    // - it returns a value for midnight - so the result is 2051222400 on macOS
-    // and would be 0 on an implementation that does set it. Every input above
-    // fails on a character that is present, which is well defined everywhere.
+    // "2035-01-02" is not asserted: whether std::get_time sets failbit at end of
+    // input is unspecified, and libc++ returns midnight.
 
     EQS(backends::rfc7231_date(1'440'938'160), "Sun, 30 Aug 2015 12:36:00 GMT");
     EQS(backends::rfc7231_date(1'796'040'000), "Mon, 30 Nov 2026 12:00:00 GMT");
@@ -666,16 +651,8 @@ void test_credential_request_offline() {
         expect_error(__LINE__, rejected, KARU_ERR_CREDENTIALS, "credential header is invalid");
     }
 
-    // CURLOPT_PROTOCOLS_STR restricts the handle to http and https; curl
-    // rejects anything else locally, without touching the network. The file URL
-    // deliberately names a path that cannot exist rather than a real one like
-    // /etc/hosts: if the protocol restriction ever regressed, this case must not
-    // be able to read a file off the developer's machine even momentarily.
-    //
-    // These run with default options, so there is no HTTP/2 build gate here and
-    // the failure is always the perform-time spelling. Assert it exactly: the
-    // tolerant "credential endpoint" prefix would also accept a setup failure,
-    // which is a different bug wearing the same message.
+    // Protocols other than http and https fail locally. The file URL names a path
+    // that cannot exist, so a regression could never read a real file.
     for (const char* url : {"file:///karu-no-such-file-6f2a", "ftp://127.0.0.1/x"}) {
         auto rejected = backends::credential_request("GET", url, "", {}, 5, {});
         expect_error_prefix(__LINE__, rejected, KARU_ERR_CREDENTIALS, "credential endpoint: ");
@@ -685,10 +662,8 @@ void test_credential_request_offline() {
     auto malformed = backends::credential_request("GET", "http://", "", {}, 5, {});
     expect_error_prefix(__LINE__, malformed, KARU_ERR_CREDENTIALS, "credential endpoint: ");
 
-    // The HTTP/2 arms of curl_http_version, swept without needing a server that
-    // speaks h2. This is the one place the tolerant prefix is earned: a libcurl
-    // built without HTTP/2 rejects CURL_HTTP_VERSION_2TLS and _2_PRIOR_KNOWLEDGE
-    // at setopt time and says "credential endpoint setup: " instead.
+    // A libcurl built without HTTP/2 rejects these at setopt time and says
+    // "credential endpoint setup: " instead.
     for (const HttpVersion version : {HttpVersion::Http2Tls, HttpVersion::Http2PriorKnowledge}) {
         HttpRequestOptions options;
         options.version = version;
@@ -696,11 +671,8 @@ void test_credential_request_offline() {
         expect_error_prefix(__LINE__, rejected, KARU_ERR_CREDENTIALS, "credential endpoint");
     }
 
-    // A connection-refused case is deliberately absent. It adds no line that the
-    // two cases above do not already cover, and its cost is the one thing here
-    // that depends on the host's network stack: a port that answers with RST is
-    // instant, but a port that silently drops turns it into a full
-    // CONNECTTIMEOUT second.
+    // No connection-refused case: a port that drops rather than resets costs a
+    // full CONNECTTIMEOUT second.
 
     // oauth_token forwards a transport failure verbatim rather than reshaping
     // it into its own "returned HTTP" wording.
@@ -757,9 +729,7 @@ void test_credential_request_transport() {
         EQS(forbidden->body, "status fixture");
     }
 
-    // A method that is neither GET nor POST goes to CURLOPT_CUSTOMREQUEST. The
-    // method is a string_view, so passing a temporary is the regression guard
-    // for the stable_method copy the implementation keeps.
+    // A temporary method string guards the copy kept for CURLOPT_CUSTOMREQUEST.
     reset_fixture_requests(__LINE__);
     auto put = backends::credential_request(std::string("PUT"), fixture_url("/oauth/ok"),
                                             "payload-123", {}, 5, {});
@@ -823,8 +793,6 @@ void test_oauth_token() {
         EQS(token->region, "");
         EQS(token->cache_prefix, "");
     }
-    // The form body reaches the endpoint intact and oauth_token appends the
-    // form content type itself.
     const std::string sent = last_request("/oauth/ok");
     EQS(request_field(sent, "method"), "POST");
     EQS(request_field(sent, "body"), "grant_type=client_credentials&scope=a+b");
@@ -843,9 +811,8 @@ void test_oauth_token() {
         expect_expiry(__LINE__, short_token->expires_at, short_before, short_after, 60);
     }
 
-    // A response with no expires_in at all falls back to one hour. This route
-    // belongs to the GCS metadata fixtures but answers any method, and it is
-    // the only response shape on the server that omits the field.
+    // No expires_in falls back to one hour. This GCS metadata route answers any
+    // method and is the only one that omits the field.
     const std::int64_t default_before = now_seconds();
     auto defaulted = backends::oauth_token(
         "test token request", fixture_url("/gcs/metadata/no-expires-in"), "x=1", {}, {});
@@ -888,14 +855,8 @@ void test_oauth_token() {
     auto broken =
         backends::oauth_token("test token request", fixture_url("/status/500"), "x=1", {}, {});
     expect_error(__LINE__, broken, KARU_ERR_CREDENTIALS, "test token request returned HTTP 500");
-    // credential_request never sets CURLOPT_FOLLOWLOCATION, so a credential
-    // endpoint is never redirect-followed. That is a security property.
-    //
-    // The route matters: /status/302 sends no Location header, so curl would
-    // stop there even WITH CURLOPT_FOLLOWLOCATION and the case would prove
-    // nothing. /redirect/ipv6 sends a real Location (http://[::1]:9/object), so
-    // a regression that turned redirect-following on would chase it and this
-    // assertion would see a transport error instead of HTTP 302.
+    // Credential endpoints are never redirect-followed. Unlike /status/302,
+    // /redirect/ipv6 sends a real Location, so following it would fail here.
     auto redirected =
         backends::oauth_token("test token request", fixture_url("/redirect/ipv6"), "x=1", {}, {});
     expect_error(__LINE__, redirected, KARU_ERR_CREDENTIALS,
@@ -918,9 +879,8 @@ backends::AwsProfile must_read_profile(int line, const ConfigSnapshot& config,
 
 void test_aws_profile_reader() {
     SECTION("AWS profile discovery");
-    // The hermeticity anchor for the whole file: ConfigBuilder(false) leaves the
-    // home directory empty, so default_aws_path() is "" and path_exists("") is
-    // a clean false. The developer's real ~/.aws is never opened.
+    // ConfigBuilder(false) leaves the home directory empty, so the developer's
+    // real ~/.aws is never opened.
     const ConfigSnapshot bare = must_freeze(ConfigBuilder(false));
     EQS(bare.default_aws_path("config"), "");
     const backends::AwsProfile nothing = must_read_profile(__LINE__, bare, "default");
@@ -955,8 +915,7 @@ void test_aws_profile_reader() {
     // every call site passes a lowercase literal.
     EQS(dev.value("Region"), "");
 
-    // The shared credentials file uses the bare profile name, never "profile
-    // NAME". The asymmetry between the two files is the bug-prone part.
+    // The shared credentials file uses the bare profile name, never "profile NAME".
     const std::string credentials_file =
         tree.write("credentials", "[dev]\n"
                                   "aws_access_key_id = AKIA_CRED\n"
@@ -1067,8 +1026,7 @@ void test_aws_profile_errors() {
     expect_error(__LINE__, half_missing, KARU_ERR_CREDENTIALS,
                  "AWS shared credentials file does not exist: '" + missing_credentials + "'");
 
-    // Both path_exists calls propagate, and they are separate returns. The first
-    // one (the config file) is reached by oversizing AWS_CONFIG_FILE...
+    // An oversized AWS_CONFIG_FILE fails the first path_exists...
     const std::string oversized_path(5000, 'x');
     ConfigBuilder uninspectable_config(false);
     OK(uninspectable_config.set("AWS_CONFIG_FILE", oversized_path.c_str()));
@@ -1083,8 +1041,7 @@ void test_aws_profile_errors() {
                         "AWS config file: cannot inspect '");
 #endif
 
-    // ...and with AWS_CONFIG_FILE unset the first path_exists returns a clean
-    // false, so the oversized path is inspected by the second one instead.
+    // ...and with AWS_CONFIG_FILE unset, the second one inspects the oversized path.
     ConfigBuilder uninspectable(false);
     OK(uninspectable.set("AWS_SHARED_CREDENTIALS_FILE", oversized_path.c_str()));
     auto uninspectable_result =
@@ -1094,8 +1051,6 @@ void test_aws_profile_errors() {
     if (!uninspectable_result)
         EQ(uninspectable_result.error().status, KARU_ERR_CREDENTIALS);
 #ifndef _WIN32
-    // POSIX-verified only: the MS STL may report "not found" with a cleared
-    // error code, which produces the "does not exist" message instead.
     expect_error_prefix(__LINE__, uninspectable_result, KARU_ERR_CREDENTIALS,
                         "AWS shared credentials file: cannot inspect '");
 #endif
@@ -1120,8 +1075,6 @@ void test_aws_profile_errors() {
     auto unreadable_credentials =
         backends::read_aws_profile(must_freeze(huge_credentials), "/vsis3/b/k", "default",
                                    "AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE", "AWS");
-    // Note the purpose string has no " file" suffix here, unlike the one the
-    // path_exists call above uses.
     expect_error(__LINE__, unreadable_credentials, KARU_ERR_CREDENTIALS,
                  "AWS shared credentials: file exceeds 1 MiB");
 }
@@ -1257,11 +1210,8 @@ void test_credential_process() {
         OK(produced->expires_at > before);
     }
 
-    // Both halves of the incompleteness test. The harness mode emits an
-    // AccessKeyId and no SecretAccessKey, which is the second disjunct; a helper
-    // whose output is not a credential document at all leaves BOTH empty and is
-    // the only way to evaluate the first one. "echo hello" is the same string
-    // under sh and cmd.exe, so it needs no #ifdef.
+    // A missing secret, then output that is not a credential document at all.
+    // "echo hello" reads the same under sh and cmd.exe.
     auto incomplete = backends::credentials_from_aws_profile(
         profile_with("credential_process", credential_process_command("incomplete")), "AWS",
         helper_timeout);
@@ -1314,8 +1264,8 @@ void test_credential_process() {
     expect_error_prefix(__LINE__, unstartable, KARU_ERR_CREDENTIALS,
                         "AWS credential_process could not start: ");
 
-    // The one deliberately slow case in this file. The helper sleeps 30 s and
-    // the deadline is 1 s, so the kill path has to work for this to return.
+    // The helper sleeps 30 s against a 1 s deadline, so this returns only if the
+    // kill path works.
     const auto started = std::chrono::steady_clock::now();
     auto timed_out = backends::credentials_from_aws_profile(
         profile_with("credential_process", credential_process_command("hang")), "AWS", 1);
