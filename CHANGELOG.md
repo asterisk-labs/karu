@@ -4,6 +4,14 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+### Added
+
+- `make fuzz` builds libFuzzer targets for the URI, HTTP header, credential
+  response and INI parsers with `KARU_FUZZ`, and CI runs each for 60 seconds.
+- A test fails every allocation of a batch in turn, on the submitting thread and
+  on the workers, and checks that each one reaches the caller as `KARU_ERR_NOMEM`
+  and leaves the client usable.
+
 ## [0.6.1] - 2026-11-30
 
 ### Fixed
