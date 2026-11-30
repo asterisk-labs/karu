@@ -113,39 +113,6 @@ std::int64_t route_baseline(int line, std::string_view route) {
     return hits;
 }
 
-// The recorded requests are serialised in arrival order, so one entry runs from
-// its own opening brace to the next one.
-std::vector<std::string> recorded_requests() {
-    const std::string document = fixture_request_body(__LINE__, "/_requests");
-    constexpr std::string_view opening = "{\"path\":";
-    std::vector<std::size_t> starts;
-    for (std::size_t at = document.find(opening); at != std::string::npos;
-         at = document.find(opening, at + 1))
-        starts.push_back(at);
-    std::vector<std::string> entries;
-    for (std::size_t index = 0; index < starts.size(); ++index) {
-        const std::size_t end = index + 1 < starts.size() ? starts[index + 1] : document.size();
-        entries.push_back(document.substr(starts[index], end - starts[index]));
-    }
-    return entries;
-}
-
-// The most recent request for a route, as a JSON fragment whose "method",
-// header names and "body" can be read with json_string.
-std::string last_request(std::string_view route) {
-    std::string found;
-    for (const std::string& entry : recorded_requests()) {
-        const std::string recorded_path = backends::json_string(entry, "path").value_or("");
-        if (recorded_path == route)
-            found = entry;
-    }
-    return found;
-}
-
-std::string request_field(const std::string& entry, std::string_view name) {
-    return backends::json_string(entry, name).value_or("");
-}
-
 // ConfigBuilder(true) is the only spelling that populates home_directory_ and
 // app_data_directory_, and on the way past it slurps every Karu option out of
 // the real environment. Clearing all of them first keeps the one
@@ -537,13 +504,15 @@ void authorized_user_cases() {
         tree.write("denied.json", authorized_user_json(fixture_url("/oauth/denied")));
     auto denied_builder = empty_builder();
     OK(denied_builder.set("GOOGLE_APPLICATION_CREDENTIALS", denied_fixture.c_str()));
-    check_error(__LINE__, load(denied_builder), "credential endpoint returned HTTP 400");
+    check_error(__LINE__, load(denied_builder),
+                "GCS authorized_user token request returned HTTP 400: invalid_grant");
 
     const std::string empty_fixture =
         tree.write("no_token.json", authorized_user_json(fixture_url("/oauth/no-token")));
     auto empty_response_builder = empty_builder();
     OK(empty_response_builder.set("GOOGLE_APPLICATION_CREDENTIALS", empty_fixture.c_str()));
-    check_error(__LINE__, load(empty_response_builder), "credential response has no access_token");
+    check_error(__LINE__, load(empty_response_builder),
+                "GCS authorized_user token request response has no access_token");
 
     // The remaining two operands of the completeness check. The refresh-token
     // shortcut case only ever takes the client_id one, so without these a
@@ -652,7 +621,8 @@ void external_account_subject_cases() {
     // So is a field name that is present but empty: the raw subject is sent on.
     const std::string empty_field = tree.write(
         "empty_field.json",
-        external_account_json(token_url, R"("subject_token_field_name":"",)", file_source));
+        external_account_json(token_url, "",
+                              concat(R"("format":{"subject_token_field_name":""},)", file_source)));
     auto empty_field_builder = empty_builder();
     OK(empty_field_builder.set("GOOGLE_APPLICATION_CREDENTIALS", empty_field.c_str()));
     reset_fixture_requests(__LINE__);
@@ -662,13 +632,29 @@ void external_account_subject_cases() {
         EQS(raw_subject->bearer_token, "oauth-access-token");
     EQS(request_field(last_request("/oauth/ok"), "body"), exchange_body("file-subject-token"));
 
+    // The field name lives in credential_source.format, as Google writes it.
+    constexpr std::string_view json_format =
+        R"("format":{"type":"json","subject_token_field_name":"id_token"},)";
+
+    // A field name outside credential_source.format is not the subject's.
+    const std::string misplaced_field = tree.write(
+        "misplaced_field.json",
+        external_account_json(token_url, R"("subject_token_field_name":"id_token",)",
+                              concat(R"("url":")", fixture_url("/gcs/subject/json"), "\"")));
+    auto misplaced_builder = empty_builder();
+    OK(misplaced_builder.set("GOOGLE_APPLICATION_CREDENTIALS", misplaced_field.c_str()));
+    reset_fixture_requests(__LINE__);
+    OK(load(misplaced_builder).has_value());
+    EQS(request_field(last_request("/oauth/ok"), "body"),
+        exchange_body("%7B%22id_token%22%3A%20%22subject-token-from-field%22%7D"));
+
     // A configured field the subject document does not carry stops the load
     // before the exchange is attempted.
     const std::string other_subject = json_path(tree.write("subject.json", R"({"other":"x"})"));
     const std::string missing_field =
         tree.write("missing_field.json",
-                   external_account_json(token_url, R"("subject_token_field_name":"id_token",)",
-                                         concat(R"("file":")", other_subject, "\"")));
+                   external_account_json(token_url, "",
+                                         concat(json_format, R"("file":")", other_subject, "\"")));
     auto missing_field_builder = empty_builder();
     OK(missing_field_builder.set("GOOGLE_APPLICATION_CREDENTIALS", missing_field.c_str()));
     const std::int64_t hits_before = route_baseline(__LINE__, "/oauth/ok");
@@ -692,9 +678,9 @@ void external_account_subject_cases() {
     EQS(request_field(last_request("/oauth/ok"), "body"), exchange_body("subject-token-from-url"));
 
     const std::string field_fixture = tree.write(
-        "url_field.json",
-        external_account_json(token_url, R"("subject_token_field_name":"id_token",)",
-                              concat(R"("url":")", fixture_url("/gcs/subject/json"), "\"")));
+        "url_field.json", external_account_json(token_url, "",
+                                                concat(json_format, R"("url":")",
+                                                       fixture_url("/gcs/subject/json"), "\"")));
     auto field_builder = empty_builder();
     OK(field_builder.set("GOOGLE_APPLICATION_CREDENTIALS", field_fixture.c_str()));
     reset_fixture_requests(__LINE__);
@@ -706,10 +692,11 @@ void external_account_subject_cases() {
         exchange_body("subject-token-from-field"));
 
     // A field that is there but empty is as useless as an absent one.
-    const std::string blank_fixture = tree.write(
-        "url_blank.json",
-        external_account_json(token_url, R"("subject_token_field_name":"id_token",)",
-                              concat(R"("url":")", fixture_url("/gcs/subject/empty-field"), "\"")));
+    const std::string blank_fixture =
+        tree.write("url_blank.json",
+                   external_account_json(token_url, "",
+                                         concat(json_format, R"("url":")",
+                                                fixture_url("/gcs/subject/empty-field"), "\"")));
     auto blank_builder = empty_builder();
     OK(blank_builder.set("GOOGLE_APPLICATION_CREDENTIALS", blank_fixture.c_str()));
     check_error(__LINE__, load(blank_builder),
@@ -730,14 +717,68 @@ void external_account_subject_cases() {
                               concat(R"("url":")", fixture_url("/gcs/subject/denied"), "\"")));
     auto denied_builder = empty_builder();
     OK(denied_builder.set("GOOGLE_APPLICATION_CREDENTIALS", denied_fixture.c_str()));
-    check_error(__LINE__, load(denied_builder), "GCS external account subject endpoint failed");
+    check_error(__LINE__, load(denied_builder),
+                "GCS external account subject endpoint returned HTTP 500: no subject");
 
     const std::string exchange_denied =
         tree.write("exchange_denied.json",
                    external_account_json(fixture_url("/oauth/denied"), "", file_source));
     auto exchange_denied_builder = empty_builder();
     OK(exchange_denied_builder.set("GOOGLE_APPLICATION_CREDENTIALS", exchange_denied.c_str()));
-    check_error(__LINE__, load(exchange_denied_builder), "credential endpoint returned HTTP 400");
+    check_error(__LINE__, load(exchange_denied_builder),
+                "GCS external account token exchange returned HTTP 400: invalid_grant");
+}
+
+void external_account_actions_cases() {
+    SECTION("GCS external account from a GitHub Actions file");
+    TempTree tree("gcs_actions");
+    // The file google-github-actions/auth writes, with its keys sorted the way
+    // `jq -S` prints them: credential_source, and the "type" nested in its
+    // format, come before the top-level "type".
+    const auto actions_file = [&](std::string_view label, std::string_view headers) {
+        return tree.write(
+            label, concat(R"({"audience":"//iam.googleapis.com/projects/1",)",
+                          R"("credential_source":{"format":{"subject_token_field_name":"value",)",
+                          R"("type":"json"},)", headers, R"("url":")",
+                          fixture_url("/gcs/subject/authorized"), R"("},)",
+                          R"("subject_token_type":"urn:ietf:params:oauth:token-type:jwt",)",
+                          R"("token_url":")", fixture_url("/oauth/ok"),
+                          R"(","type":"external_account"})"));
+    };
+
+    auto builder = empty_builder();
+    const std::string sorted =
+        actions_file("sorted.json", R"("headers":{"Authorization":"Bearer request-token"},)");
+    OK(builder.set("GOOGLE_APPLICATION_CREDENTIALS", sorted.c_str()));
+    reset_fixture_requests(__LINE__);
+    auto exchanged = load(builder);
+    OK(exchanged.has_value());
+    if (exchanged)
+        EQS(exchanged->bearer_token, "oauth-access-token");
+    EQS(request_field(last_request("/gcs/subject/authorized"), "authorization"),
+        "Bearer request-token");
+    EQS(request_field(last_request("/oauth/ok"), "body"),
+        exchange_body("subject-token-from-headers"));
+
+    // Without the headers the subject endpoint refuses, and says why.
+    auto bare_builder = empty_builder();
+    const std::string bare = actions_file("bare.json", "");
+    OK(bare_builder.set("GOOGLE_APPLICATION_CREDENTIALS", bare.c_str()));
+    check_error(__LINE__, load(bare_builder),
+                "GCS external account subject endpoint returned HTTP 401: missing request token");
+
+    auto numeric_builder = empty_builder();
+    const std::string numeric = actions_file("numeric.json", R"("headers":{"X-Count":1},)");
+    OK(numeric_builder.set("GOOGLE_APPLICATION_CREDENTIALS", numeric.c_str()));
+    check_error(__LINE__, load(numeric_builder),
+                "GCS external_account credential_source.headers must map header names to strings");
+
+    // credential_request refuses a header that would split the request.
+    auto injected_builder = empty_builder();
+    const std::string injected =
+        actions_file("injected.json", R"("headers":{"Authorization":"Bearer a\r\nX-Evil: 1"},)");
+    OK(injected_builder.set("GOOGLE_APPLICATION_CREDENTIALS", injected.c_str()));
+    check_error(__LINE__, load(injected_builder), "credential header is invalid");
 }
 
 void external_account_impersonation_cases() {
@@ -786,7 +827,24 @@ void external_account_impersonation_cases() {
         impersonation_fixture("denied.json", fixture_url("/gcs/impersonate/denied"));
     auto denied_builder = empty_builder();
     OK(denied_builder.set("GOOGLE_APPLICATION_CREDENTIALS", denied.c_str()));
-    check_error(__LINE__, load(denied_builder), "GCS service account impersonation failed");
+    check_error(__LINE__, load(denied_builder),
+                "GCS service account impersonation returned HTTP 403: impersonation denied");
+
+    // Google APIs nest the error in an object.
+    const std::string forbidden =
+        impersonation_fixture("forbidden.json", fixture_url("/gcs/impersonate/forbidden"));
+    auto forbidden_builder = empty_builder();
+    OK(forbidden_builder.set("GOOGLE_APPLICATION_CREDENTIALS", forbidden.c_str()));
+    check_error(__LINE__, load(forbidden_builder),
+                "GCS service account impersonation returned HTTP 403: "
+                "iam.serviceAccounts.getAccessToken");
+
+    const std::string bad_expiry =
+        impersonation_fixture("bad_expiry.json", fixture_url("/gcs/impersonate/bad-expiry"));
+    auto bad_expiry_builder = empty_builder();
+    OK(bad_expiry_builder.set("GOOGLE_APPLICATION_CREDENTIALS", bad_expiry.c_str()));
+    check_error(__LINE__, load(bad_expiry_builder),
+                "GCS impersonation expireTime is not an ISO 8601 time");
 
     // A 200 with no token and a 200 that is already expired are the same
     // failure, one for each operand of the check.
@@ -802,15 +860,11 @@ void external_account_impersonation_cases() {
     OK(expired_builder.set("GOOGLE_APPLICATION_CREDENTIALS", expired.c_str()));
     check_error(__LINE__, load(expired_builder), "GCS impersonation response has no token");
 
-    // /gcs/impersonate/expired only proves a well-formed timestamp in the past.
-    // Pointing the impersonation call at the OAuth route instead answers 200
-    // with a document carrying neither accessToken nor expireTime, so
-    // iso8601_epoch is handed an empty string and returns 0 out of its parse
-    // failure rather than out of a date. No fixture route serves an accessToken
-    // beside an unparseable expireTime, so this cannot tell the expiry operand
-    // apart from the token operand; what it does pin is the message for a 200
-    // of the wrong shape, and the hit count proves the impersonation POST was
-    // really made rather than the load having failed earlier in the exchange.
+    // Pointing the impersonation call at the OAuth route answers 200 with a
+    // document carrying neither accessToken nor expireTime. This pins the
+    // message for a 200 of the wrong shape, and the hit count proves the
+    // impersonation POST was really made rather than the load having failed
+    // earlier in the exchange.
     const std::string unparsable = impersonation_fixture("unparsable.json", token_url);
     auto unparsable_builder = empty_builder();
     OK(unparsable_builder.set("GOOGLE_APPLICATION_CREDENTIALS", unparsable.c_str()));
@@ -951,6 +1005,18 @@ void metadata_cases() {
         check_expiry(__LINE__, without_expiry->expires_at, no_expiry_before + 3600);
     }
 
+    // A hostile lifetime must neither overflow nor expire the token at once.
+    for (const auto& [route, lifetime] :
+         {std::pair{"/oauth/huge-expiry", 86400}, std::pair{"/oauth/negative-expiry", 60}}) {
+        auto hostile_builder = empty_builder();
+        OK(hostile_builder.set("GCS_METADATA_ENDPOINT", fixture_url(route).c_str()));
+        const std::int64_t hostile_before = static_cast<std::int64_t>(std::time(nullptr));
+        auto hostile = load(hostile_builder);
+        OK(hostile.has_value());
+        if (hostile)
+            check_expiry(__LINE__, hostile->expires_at, hostile_before + lifetime);
+    }
+
     auto no_token_builder = empty_builder();
     OK(no_token_builder.set("GCS_METADATA_ENDPOINT",
                             fixture_url("/gcs/metadata/no-token").c_str()));
@@ -1006,6 +1072,7 @@ void test_gcs_credentials() {
     service_account_cases();
     authorized_user_cases();
     external_account_subject_cases();
+    external_account_actions_cases();
     external_account_impersonation_cases();
     cloud_sdk_cases();
     private_key_option_cases();

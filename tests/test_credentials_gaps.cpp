@@ -37,7 +37,8 @@ void oauth_response_shapes() {
     // A 200 whose access_token is present but empty is not a credential. The
     // provider suites cannot ask for this shape, because the token endpoint they
     // reach is fixed by the provider's own URL construction.
-    auto empty = backends::oauth_token(fixture_url("/oauth/empty-token"), "grant_type=none");
+    auto empty = backends::oauth_token("test token request", fixture_url("/oauth/empty-token"),
+                                       "grant_type=none");
     OK(!empty.has_value());
     if (!empty) {
         EQ(empty.error().status, KARU_ERR_CREDENTIALS);
@@ -46,7 +47,8 @@ void oauth_response_shapes() {
 
     // expires_in arrives quoted from some issuers, so the lifetime has to come
     // out of a JSON string as well as a JSON number.
-    auto quoted = backends::oauth_token(fixture_url("/oauth/quoted-expiry"), "grant_type=none");
+    auto quoted = backends::oauth_token("test token request", fixture_url("/oauth/quoted-expiry"),
+                                        "grant_type=none");
     OK(quoted.has_value());
     if (quoted) {
         EQS(quoted->bearer_token, "quoted-expiry-token");

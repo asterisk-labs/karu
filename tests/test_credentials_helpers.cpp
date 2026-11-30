@@ -10,7 +10,9 @@
 #include "test_support.hpp"
 
 #include <chrono>
+#include <clocale>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <optional>
 #include <string>
@@ -177,6 +179,14 @@ void test_file_helpers() {
     auto past_limit = backends::read_text_file(over, "blob");
     expect_error(__LINE__, past_limit, KARU_ERR_CREDENTIALS, "blob: file exceeds 1 MiB");
 
+    // The path is UTF-8 whatever the platform's code page, as path_exists
+    // already assumes.
+    const std::string accented = tree.write("Jos\xc3\xa9/credentials", "[default]\n");
+    auto accented_read = backends::read_text_file(accented, "AWS shared credentials");
+    OK(accented_read.has_value());
+    if (accented_read)
+        EQS(*accented_read, "[default]\n");
+
     // Binary mode: embedded NULs and CR survive, which is what lets a real ini
     // file carry a credential_process command containing a NUL.
     const std::string raw("a\0b\r\nc\0d\n", 9);
@@ -196,13 +206,23 @@ void test_json_scanner() {
     expect_text(__LINE__, backends::json_string(R"({"a":"one","b"  :  "two"})", "a"), "one");
     expect_text(__LINE__, backends::json_string(R"({"a":"one","b"  :  "two"})", "b"), "two");
 
-    // json_string is a scanner, not a parser: a textual hit that is not
-    // followed by a colon is skipped, so a key that also appears as a value or
-    // inside a nested object still resolves to the real binding.
+    // Only top-level keys match. A key that also appears as a value, or inside
+    // a nested object that sorts first (jq -S), never shadows the real binding.
     expect_text(__LINE__, backends::json_string(R"({"x":"name","name":"real"})", "name"), "real");
-    expect_text(__LINE__, backends::json_string(R"({"k" 1, "k": "v"})", "k"), "v");
-    // The needle is the whole document, so the cursor lands at json.size().
+    expect_text(__LINE__,
+                backends::json_string(
+                    R"({"credential_source":{"format":{"type":"text"}},"type":"external_account"})",
+                    "type"),
+                "external_account");
+    expect_text(__LINE__, backends::json_string(R"({"a":["}",{"name":"x"}],"name":"y"})", "name"),
+                "y");
+    expect_no_text(__LINE__, backends::json_string(R"({"outer":{"name":"nested"}})", "name"));
+    // A malformed member ends the scan rather than resynchronising on a later
+    // textual match.
+    expect_no_text(__LINE__, backends::json_string(R"({"k" 1, "k": "v"})", "k"));
+    expect_no_text(__LINE__, backends::json_string(R"({"a":"1" "k":"v"})", "k"));
     expect_no_text(__LINE__, backends::json_string(R"("name")", "name"));
+    expect_no_text(__LINE__, backends::json_string(R"(["name","x"])", "name"));
 
     // A value that is not a string is "missing", never a coercion.
     expect_no_text(__LINE__, backends::json_string(R"({"n":5})", "n"));
@@ -242,25 +262,52 @@ void test_json_scanner() {
     expect_no_number(__LINE__, backends::json_integer(R"({"n"})", "n"));
     expect_no_number(__LINE__, backends::json_integer(R"({"n": true})", "n"));
     expect_no_number(__LINE__, backends::json_integer(R"({"n": })", "n"));
+    expect_no_number(__LINE__, backends::json_integer(R"({"n": 1.5})", "n"));
+
+    const auto source = backends::json_object(
+        R"({"credential_source":{"url":"u","headers":{"A":"1","B":"x\"y"}},"n":{}})",
+        "credential_source");
+    OK(source.has_value());
+    if (source) {
+        expect_text(__LINE__, backends::json_string(*source, "url"), "u");
+        const auto headers = backends::json_object(*source, "headers");
+        OK(headers.has_value());
+        if (headers) {
+            const auto members = backends::json_string_members(*headers);
+            OK(members.has_value());
+            if (members && members->size() == 2) {
+                EQS((*members)[0].first, "A");
+                EQS((*members)[0].second, "1");
+                EQS((*members)[1].first, "B");
+                EQS((*members)[1].second, "x\"y");
+            } else {
+                fail(__LINE__, "expected two string members");
+            }
+        }
+    }
+    OK(!backends::json_object(R"({"credential_source":"text"})", "credential_source"));
+    const auto empty_members = backends::json_string_members("{}");
+    OK(empty_members.has_value() && empty_members->empty());
+    OK(!backends::json_string_members(R"({"A":1})"));
+    OK(!backends::json_string_members(R"({"A":"1")"));
 }
 
 // Time and range formatting
 
 void test_time_and_range_helpers() {
     SECTION("credential time formatting");
-    EQ(backends::iso8601_epoch("2035-01-02T03:04:05Z"), 2'051'319'845);
+    EQ(backends::iso8601_epoch("2035-01-02T03:04:05Z").value_or(-1), 2'051'319'845);
     // substr(0, 19) discards both the fractional seconds and the zone.
-    EQ(backends::iso8601_epoch("2035-01-02T03:04:05.123456Z"), 2'051'319'845);
-    // The Unix epoch is indistinguishable from the failure return. That is the
-    // contract, not a bug: callers treat 0 as "no expiry".
-    EQ(backends::iso8601_epoch("1970-01-01T00:00:00Z"), 0);
+    EQ(backends::iso8601_epoch("2035-01-02T03:04:05.123456Z").value_or(-1), 2'051'319'845);
+    // The Unix epoch is a time like any other, not the failure.
+    EQ(backends::iso8601_epoch("1970-01-01T00:00:00Z").value_or(-1), 0);
 
-    EQ(backends::iso8601_epoch(""), 0);
-    EQ(backends::iso8601_epoch("not-a-date"), 0);
+    OK(!backends::iso8601_epoch(""));
+    OK(!backends::iso8601_epoch("not-a-date"));
     // The format has a literal 'T', so a space-separated timestamp is rejected.
-    EQ(backends::iso8601_epoch("2035-01-02 03:04:05"), 0);
-    EQ(backends::iso8601_epoch("2035-01-02X03:04:05"), 0);
-    EQ(backends::iso8601_epoch("garbage-but-exactly-19c"), 0);
+    OK(!backends::iso8601_epoch("2035-01-02 03:04:05"));
+    OK(!backends::iso8601_epoch("2035-01-02X03:04:05"));
+    OK(!backends::iso8601_epoch("garbage-but-exactly-19c"));
     // A date with no time at all ("2035-01-02") is NOT asserted here, and must
     // not be: std::get_time hits end-of-input while looking for the literal 'T'
     // and the standard leaves it open whether that sets failbit. libc++ does not
@@ -269,6 +316,7 @@ void test_time_and_range_helpers() {
     // fails on a character that is present, which is well defined everywhere.
 
     EQS(backends::rfc7231_date(1'440'938'160), "Sun, 30 Aug 2015 12:36:00 GMT");
+    EQS(backends::rfc7231_date(1'796'040'000), "Mon, 30 Nov 2026 12:00:00 GMT");
     EQS(backends::date_utc(1'440'938'160, "%Y%m%dT%H%M%SZ"), "20150830T123600Z");
     EQS(backends::date_utc(1'440'938'160, "%Y%m%d"), "20150830");
     EQS(backends::date_utc(0, "%Y-%m-%dT%H:%M:%SZ"), "1970-01-01T00:00:00Z");
@@ -278,6 +326,28 @@ void test_time_and_range_helpers() {
     EQS(backends::range_header(0, 4096), "bytes=0-4095");
     // Guards against a 32-bit truncation regression in the offset arithmetic.
     EQS(backends::range_header(4'294'967'296ull, 2), "bytes=4294967296-4294967297");
+}
+
+void test_date_under_host_locale() {
+    SECTION("signed dates under a host locale");
+    // Hosts such as R or QGIS call setlocale(LC_ALL, ""). The Date header is
+    // signed, so a localised weekday or month makes the server reject it.
+    const std::string saved = std::setlocale(LC_TIME, nullptr);
+    const char* chosen = nullptr;
+    for (const char* name : {"fr_FR.UTF-8", "fr_FR.utf8", "fr_FR", "de_DE.UTF-8", "de_DE.utf8",
+                             "es_ES.UTF-8", "es_ES.utf8", "French_France.1252"}) {
+        if (std::setlocale(LC_TIME, name) != nullptr) {
+            chosen = name;
+            break;
+        }
+    }
+    if (chosen == nullptr) {
+        std::printf("  skipped: no non-English LC_TIME locale is installed\n");
+        return;
+    }
+    const std::string date = backends::rfc7231_date(1'796'040'000);
+    std::setlocale(LC_TIME, saved.c_str());
+    string_at(__LINE__, date, "Mon, 30 Nov 2026 12:00:00 GMT", chosen);
 }
 
 // read_ini
@@ -634,9 +704,9 @@ void test_credential_request_offline() {
 
     // oauth_token forwards a transport failure verbatim rather than reshaping
     // it into its own "returned HTTP" wording.
-    auto forwarded = backends::oauth_token("http://", "x=1", {}, {});
-    expect_error_prefix(__LINE__, forwarded, KARU_ERR_CREDENTIALS, "credential endpoint: ");
-    OK(!forwarded && !forwarded.error().message.starts_with("credential endpoint returned HTTP"));
+    auto forwarded = backends::oauth_token("test token request", "http://", "x=1", {}, {});
+    expect_error_prefix(__LINE__, forwarded, KARU_ERR_CREDENTIALS,
+                        "test token request: credential endpoint: ");
 }
 
 // credential_request against the loopback fixture
@@ -661,10 +731,10 @@ void test_credential_request_transport() {
         expect_text(__LINE__, backends::json_string(fetched->body, "access_token"),
                     "oauth-access-token");
     }
-    const std::string sent = fixture_request_body(__LINE__, "/_requests");
-    expect_text(__LINE__, backends::json_string(sent, "method"), "GET");
-    expect_text(__LINE__, backends::json_string(sent, "x-karu-test"), "abc");
-    expect_text(__LINE__, backends::json_string(sent, "user-agent"), "karu-test/1");
+    const std::string sent = last_request("/oauth/ok");
+    EQS(request_field(sent, "method"), "GET");
+    EQS(request_field(sent, "x-karu-test"), "abc");
+    EQS(request_field(sent, "user-agent"), "karu-test/1");
 
     // CURLOPT_CAPATH is not supported by every TLS backend (Schannel rejects it
     // outright), so both outcomes are legitimate here.
@@ -696,9 +766,9 @@ void test_credential_request_transport() {
     OK(put.has_value());
     if (put)
         EQ(put->status, 200);
-    const std::string put_log = fixture_request_body(__LINE__, "/_requests");
-    expect_text(__LINE__, backends::json_string(put_log, "method"), "PUT");
-    expect_text(__LINE__, backends::json_string(put_log, "body"), "payload-123");
+    const std::string put_log = last_request("/oauth/ok");
+    EQS(request_field(put_log, "method"), "PUT");
+    EQS(request_field(put_log, "body"), "payload-123");
 
     // The same custom-method path with an empty body never sets POSTFIELDS.
     reset_fixture_requests(__LINE__);
@@ -706,9 +776,9 @@ void test_credential_request_transport() {
     OK(bodiless.has_value());
     if (bodiless)
         EQ(bodiless->status, 200);
-    const std::string bodiless_log = fixture_request_body(__LINE__, "/_requests");
-    expect_text(__LINE__, backends::json_string(bodiless_log, "method"), "PUT");
-    expect_text(__LINE__, backends::json_string(bodiless_log, "body"), "");
+    const std::string bodiless_log = last_request("/oauth/ok");
+    EQS(request_field(bodiless_log, "method"), "PUT");
+    EQS(request_field(bodiless_log, "body"), "");
 }
 
 void test_credential_request_proxy() {
@@ -737,9 +807,9 @@ void test_oauth_token() {
 
     reset_fixture_requests(__LINE__);
     const std::int64_t before = now_seconds();
-    auto token =
-        backends::oauth_token(fixture_url("/oauth/ok"), "grant_type=client_credentials&scope=a+b",
-                              {{"X-Karu-Extra", "yes"}}, {});
+    auto token = backends::oauth_token("test token request", fixture_url("/oauth/ok"),
+                                       "grant_type=client_credentials&scope=a+b",
+                                       {{"X-Karu-Extra", "yes"}}, {});
     const std::int64_t after = now_seconds();
     OK(token.has_value());
     if (token) {
@@ -755,18 +825,17 @@ void test_oauth_token() {
     }
     // The form body reaches the endpoint intact and oauth_token appends the
     // form content type itself.
-    const std::string sent = fixture_request_body(__LINE__, "/_requests");
-    expect_text(__LINE__, backends::json_string(sent, "method"), "POST");
-    expect_text(__LINE__, backends::json_string(sent, "body"),
-                "grant_type=client_credentials&scope=a+b");
-    expect_text(__LINE__, backends::json_string(sent, "content-type"),
-                "application/x-www-form-urlencoded");
-    expect_text(__LINE__, backends::json_string(sent, "x-karu-extra"), "yes");
+    const std::string sent = last_request("/oauth/ok");
+    EQS(request_field(sent, "method"), "POST");
+    EQS(request_field(sent, "body"), "grant_type=client_credentials&scope=a+b");
+    EQS(request_field(sent, "content-type"), "application/x-www-form-urlencoded");
+    EQS(request_field(sent, "x-karu-extra"), "yes");
 
     // The 60 second floor keeps the credential cache from re-fetching a
     // very short token on every single request.
     const std::int64_t short_before = now_seconds();
-    auto short_token = backends::oauth_token(fixture_url("/oauth/short"), "x=1", {}, {});
+    auto short_token =
+        backends::oauth_token("test token request", fixture_url("/oauth/short"), "x=1", {}, {});
     const std::int64_t short_after = now_seconds();
     OK(short_token.has_value());
     if (short_token) {
@@ -778,8 +847,8 @@ void test_oauth_token() {
     // belongs to the GCS metadata fixtures but answers any method, and it is
     // the only response shape on the server that omits the field.
     const std::int64_t default_before = now_seconds();
-    auto defaulted =
-        backends::oauth_token(fixture_url("/gcs/metadata/no-expires-in"), "x=1", {}, {});
+    auto defaulted = backends::oauth_token(
+        "test token request", fixture_url("/gcs/metadata/no-expires-in"), "x=1", {}, {});
     const std::int64_t default_after = now_seconds();
     OK(defaulted.has_value());
     if (defaulted) {
@@ -787,18 +856,38 @@ void test_oauth_token() {
         expect_expiry(__LINE__, defaulted->expires_at, default_before, default_after, 3600);
     }
 
-    auto no_token = backends::oauth_token(fixture_url("/oauth/no-token"), "x=1", {}, {});
-    expect_error(__LINE__, no_token, KARU_ERR_CREDENTIALS,
-                 "credential response has no access_token");
-    // A response that is not JSON at all reads the same way.
-    auto not_json = backends::oauth_token(fixture_url("/status/200"), "x=1", {}, {});
-    expect_error(__LINE__, not_json, KARU_ERR_CREDENTIALS,
-                 "credential response has no access_token");
+    // A lifetime past INT64_MAX - now would overflow, and a negative one would
+    // expire the token before its first use. Both are clamped to [60, 86400].
+    for (const auto& [route, lifetime] :
+         {std::pair{"/oauth/huge-expiry", 86400}, std::pair{"/oauth/negative-expiry", 60}}) {
+        const std::int64_t hostile_before = now_seconds();
+        auto hostile =
+            backends::oauth_token("test token request", fixture_url(route), "x=1", {}, {});
+        const std::int64_t hostile_after = now_seconds();
+        OK(hostile.has_value());
+        if (hostile)
+            expect_expiry(__LINE__, hostile->expires_at, hostile_before, hostile_after, lifetime);
+    }
 
-    auto denied = backends::oauth_token(fixture_url("/oauth/denied"), "x=1", {}, {});
-    expect_error(__LINE__, denied, KARU_ERR_CREDENTIALS, "credential endpoint returned HTTP 400");
-    auto broken = backends::oauth_token(fixture_url("/status/500"), "x=1", {}, {});
-    expect_error(__LINE__, broken, KARU_ERR_CREDENTIALS, "credential endpoint returned HTTP 500");
+    auto no_token =
+        backends::oauth_token("test token request", fixture_url("/oauth/no-token"), "x=1", {}, {});
+    expect_error(__LINE__, no_token, KARU_ERR_CREDENTIALS,
+                 "test token request response has no access_token");
+    // A response that is not JSON at all reads the same way.
+    auto not_json =
+        backends::oauth_token("test token request", fixture_url("/status/200"), "x=1", {}, {});
+    expect_error(__LINE__, not_json, KARU_ERR_CREDENTIALS,
+                 "test token request response has no access_token");
+
+    // The server's error code is the useful part of a refusal; a body that is
+    // not an error document adds nothing.
+    auto denied =
+        backends::oauth_token("test token request", fixture_url("/oauth/denied"), "x=1", {}, {});
+    expect_error(__LINE__, denied, KARU_ERR_CREDENTIALS,
+                 "test token request returned HTTP 400: invalid_grant");
+    auto broken =
+        backends::oauth_token("test token request", fixture_url("/status/500"), "x=1", {}, {});
+    expect_error(__LINE__, broken, KARU_ERR_CREDENTIALS, "test token request returned HTTP 500");
     // credential_request never sets CURLOPT_FOLLOWLOCATION, so a credential
     // endpoint is never redirect-followed. That is a security property.
     //
@@ -807,9 +896,10 @@ void test_oauth_token() {
     // nothing. /redirect/ipv6 sends a real Location (http://[::1]:9/object), so
     // a regression that turned redirect-following on would chase it and this
     // assertion would see a transport error instead of HTTP 302.
-    auto redirected = backends::oauth_token(fixture_url("/redirect/ipv6"), "x=1", {}, {});
+    auto redirected =
+        backends::oauth_token("test token request", fixture_url("/redirect/ipv6"), "x=1", {}, {});
     expect_error(__LINE__, redirected, KARU_ERR_CREDENTIALS,
-                 "credential endpoint returned HTTP 302");
+                 "test token request returned HTTP 302");
 }
 
 // read_aws_profile
@@ -1069,8 +1159,8 @@ void test_aws_json_credentials() {
         EQS(nothing.session_token, "");
         EQ(nothing.expires_at, 0);
     }
-    // An unparseable Expiration takes the branch but yields 0, which is
-    // indistinguishable from having no Expiration at all.
+    // credential_process may omit Expiration, and aws_json_credentials still
+    // reads an unparseable one the same way.
     const ProviderCredentials bad_expiry = backends::aws_json_credentials(
         R"({"AccessKeyId":"A","SecretAccessKey":"S","Expiration":"garbage"})");
     EQ(bad_expiry.expires_at, 0);
@@ -1228,6 +1318,7 @@ void test_credential_helpers() {
     test_file_helpers();
     test_json_scanner();
     test_time_and_range_helpers();
+    test_date_under_host_locale();
     test_ini_reader();
     test_callback_credentials();
     test_configured_headers();

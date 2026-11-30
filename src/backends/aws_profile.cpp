@@ -102,7 +102,7 @@ ProviderCredentials aws_json_credentials(std::string_view json) {
     result.session_token =
         json_string(json, "Token").value_or(json_string(json, "SessionToken").value_or(""));
     if (auto expiration = json_string(json, "Expiration"))
-        result.expires_at = iso8601_epoch(*expiration);
+        result.expires_at = iso8601_epoch(*expiration).value_or(0);
     return result;
 }
 

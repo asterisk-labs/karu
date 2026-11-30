@@ -426,7 +426,7 @@ void web_identity_failures() {
         lacks(__LINE__, refused.error().message, "AWS web identity exchange returned HTTP 0");
 
     denied(__LINE__, with_endpoint(fixture_url("/aws/sts/denied")),
-           "AWS web identity exchange returned HTTP 403");
+           "AWS web identity exchange returned HTTP 403: AccessDenied");
     // The fixture omits SecretAccessKey, so one response walks both the found
     // and the missing-open-tag arms of the XML reader.
     denied(__LINE__, with_endpoint(fixture_url("/aws/sts/incomplete")),
@@ -442,6 +442,9 @@ void web_identity_failures() {
     // Every string is present here; only the expiry check can reject it.
     denied(__LINE__, with_endpoint(fixture_url("/aws/sts/expired")),
            "AWS web identity response is incomplete");
+    // An Expiration that does not parse is not "never expires".
+    denied(__LINE__, with_endpoint(fixture_url("/aws/sts/bad-expiration")),
+           "AWS web identity Expiration is not an ISO 8601 time");
 }
 
 void web_identity_success() {
@@ -595,7 +598,7 @@ void container_requests() {
     auto refused = load(unreachable);
     denied_prefix(__LINE__, refused, "credential endpoint: ");
     if (!refused)
-        lacks(__LINE__, refused.error().message, "AWS container credentials request failed");
+        lacks(__LINE__, refused.error().message, "AWS container credentials endpoint returned");
 
     // The token file is padded, so the Authorization header only matches once
     // it has been trimmed.
@@ -669,11 +672,11 @@ void container_requests() {
         OK(unauthenticated->expires_at > static_cast<std::int64_t>(std::time(nullptr)));
 
     denied(__LINE__, anonymous(__LINE__, "/aws/container/denied"),
-           "AWS container credentials request failed");
+           "AWS container credentials endpoint returned HTTP 401: not authorized");
     // The status check is a 2xx range test, so a redirect is a failure too and
     // no Location is followed.
     denied(__LINE__, anonymous(__LINE__, "/status/301"),
-           "AWS container credentials request failed");
+           "AWS container credentials endpoint returned HTTP 301");
 
     // No fields at all, then a document missing only the token.
     denied(__LINE__, anonymous(__LINE__, "/oauth/no-token"),
@@ -716,6 +719,20 @@ void instance_metadata_gate() {
             OK(std::chrono::steady_clock::now() - gate_started < std::chrono::seconds(1));
         }
     }
+
+    // When every source comes up empty, the error says what each one found.
+    // The metadata requests go through the loopback fixture as a proxy, and
+    // the proxy variables are cleared so that NO_PROXY cannot send them to
+    // the real link-local address.
+    const ScopedEnvironment lower_bypass{"no_proxy", nullptr};
+    const ScopedEnvironment upper_bypass{"NO_PROXY", nullptr};
+    ConfigBuilder metadata = empty_builder();
+    OK(metadata.set("AWS_EC2_METADATA_DISABLED", "NO"));
+    OK(metadata.set("KARU_HTTP_PROXY", fixture_url("").c_str()));
+    denied(__LINE__, load(metadata),
+           "/vsis3/bucket/key: no AWS credentials (AWS profile 'default' was not found; IMDS "
+           "role request returned HTTP 404); set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, "
+           "install a custom provider, or set AWS_NO_SIGN_REQUEST=YES for a public object");
 }
 
 void web_identity_token_path_expansion() {

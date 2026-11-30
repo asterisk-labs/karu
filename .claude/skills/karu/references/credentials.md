@@ -50,6 +50,8 @@ For each transfer (`RequestBuilder::resolve_credentials`):
 4. An empty native result is not an error by itself: the backend then fails with its
    own message, for example
    `/vsis3/bucket/key: no AWS credentials; set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, install a custom provider, or set AWS_NO_SIGN_REQUEST=YES for a public object`.
+   When the S3 chain also tried IMDS, the message lists what each source said, for example
+   `/vsis3/bucket/key: no AWS credentials (AWS profile 'default' was not found; IMDS token request: ...); set AWS_ACCESS_KEY_ID ...`.
 
 ## 3. AWS S3
 
@@ -144,8 +146,8 @@ Native chain, first match wins:
    `~/.config/gcloud/application_default_credentials.json`
    (`%APPDATA%\gcloud\application_default_credentials.json` on Windows). Supported
    `type` values: `service_account` (signed JWT), `authorized_user` (refresh token), and
-   `external_account` with a file or URL subject token, optional
-   `subject_token_field_name`, STS exchange and optional
+   `external_account` with a file or URL subject token (`credential_source.headers` is
+   sent with the URL request), optional `subject_token_field_name`, STS exchange and optional
    `service_account_impersonation_url`. Other types fail.
 5. `GCS_PRIVATE_KEY` or `GCS_PRIVATE_KEY_FILE` (one of them) with `GCS_CLIENT_EMAIL`.
 6. The metadata server at `GCS_METADATA_ENDPOINT` (default

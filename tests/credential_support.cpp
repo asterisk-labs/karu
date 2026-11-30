@@ -17,6 +17,7 @@
 #include <openssl/pem.h>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace karu::test {
 namespace {
@@ -167,6 +168,44 @@ std::string fixture_request_body(int line, std::string_view route) {
 
 void reset_fixture_requests(int line) {
     static_cast<void>(fixture_request_body(line, "/_reset"));
+}
+
+namespace {
+
+// The recorded requests are serialised in arrival order, so one entry runs from
+// its own opening brace to the next one.
+std::vector<std::string> recorded_requests() {
+    const std::string document = fixture_request_body(__LINE__, "/_requests");
+    constexpr std::string_view opening = "{\"path\":";
+    std::vector<std::size_t> starts;
+    for (std::size_t at = document.find(opening); at != std::string::npos;
+         at = document.find(opening, at + 1))
+        starts.push_back(at);
+    std::vector<std::string> entries;
+    for (std::size_t index = 0; index < starts.size(); ++index) {
+        const std::size_t end = index + 1 < starts.size() ? starts[index + 1] : document.size();
+        entries.push_back(document.substr(starts[index], end - starts[index]));
+    }
+    return entries;
+}
+
+} // namespace
+
+std::string last_request(std::string_view route) {
+    std::string found;
+    for (const std::string& entry : recorded_requests()) {
+        const std::string recorded_path = backends::json_string(entry, "path").value_or("");
+        if (recorded_path == route)
+            found = entry;
+    }
+    return found;
+}
+
+std::string request_field(std::string_view entry, std::string_view name) {
+    if (auto value = backends::json_string(entry, name))
+        return std::move(*value);
+    const auto headers = backends::json_object(entry, "headers");
+    return headers ? backends::json_string(*headers, name).value_or("") : "";
 }
 
 ConfigBuilder empty_builder() {

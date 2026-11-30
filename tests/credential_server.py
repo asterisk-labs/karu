@@ -124,6 +124,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/oauth/denied":
             self.send_json(400, {"error": "invalid_grant"})
             return
+        if path == "/oauth/described":
+            self.send_json(401, {"error": "invalid_client",
+                                 "error_description": "AADSTS7000215: Invalid client secret."
+                                                      "\r\nTrace ID: 1"})
+            return
+        if path == "/oauth/huge-expiry":
+            self.send_json(200, {"access_token": "huge-expiry-token",
+                                 "expires_in": 9223372036854775807})
+            return
+        if path == "/oauth/negative-expiry":
+            self.send_json(200, {"access_token": "negative-expiry-token", "expires_in": -5})
+            return
 
         # AWS AssumeRoleWithWebIdentity.
         if path == "/aws/sts/ok":
@@ -144,6 +156,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/aws/sts/denied":
             self.send_body(403, b"<Error><Code>AccessDenied</Code></Error>", "text/xml")
+            return
+        if path == "/aws/sts/bad-expiration":
+            self.send_body(200, sts_xml("ASIASTSFIXTURE", "sts-secret", "sts-session", "soon"),
+                           "text/xml")
+            return
+
+        # AWS instance metadata, reached through KARU_HTTP_PROXY. The token is
+        # issued and the role listing is left to the 404 fallback.
+        if path == "/latest/api/token" and self.command == "PUT":
+            self.send_text(200, "imds-session-token")
             return
 
         # AWS container credentials (ECS and EKS pod identity).
@@ -205,6 +227,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/gcs/subject/denied":
             self.send_json(500, {"error": "no subject"})
             return
+        if path == "/gcs/subject/authorized":
+            # The google-github-actions/auth shape: the subject URL needs the
+            # headers from credential_source.headers.
+            if self.headers.get("Authorization") != "Bearer request-token":
+                self.send_json(401, {"message": "missing request token"})
+                return
+            self.send_json(200, {"count": 1, "value": "subject-token-from-headers"})
+            return
 
         # GCS service account impersonation.
         if path == "/gcs/impersonate/ok":
@@ -220,6 +250,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/gcs/impersonate/denied":
             self.send_json(403, {"error": "impersonation denied"})
+            return
+        if path == "/gcs/impersonate/forbidden":
+            self.send_json(403, {"error": {"code": 403, "status": "PERMISSION_DENIED",
+                                           "message": "iam.serviceAccounts.getAccessToken"}})
+            return
+        if path == "/gcs/impersonate/bad-expiry":
+            self.send_json(200, {"accessToken": "impersonated-token", "expireTime": "soon"})
             return
 
         # Azure App Service identity and IMDS share this response shape.

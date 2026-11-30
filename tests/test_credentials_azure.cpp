@@ -63,14 +63,15 @@ void expect_failure(int line, const Result& result, karu_status status, std::str
 
 // The libcurl text after the prefix is version specific, so only the prefix
 // karu itself adds is an assertion.
-void expect_transport_failure(int line, const Result& result) {
+void expect_transport_failure(int line, const Result& result,
+                              std::string_view prefix = "credential endpoint: ") {
     ++checks;
     if (result) {
         fail(line, "expected a transport failure, got credentials");
         return;
     }
     if (result.error().status != KARU_ERR_CREDENTIALS ||
-        !result.error().message.starts_with("credential endpoint: "))
+        !result.error().message.starts_with(prefix))
         fail(line, "not a transport failure: '" + result.error().message + "'");
 }
 
@@ -357,7 +358,21 @@ void azure_service_principal() {
                                     {"AZURE_CLIENT_SECRET", "secret"},
                                     {"AZURE_AUTHORITY_HOST", oauth_authority("/oauth/denied")}});
         expect_failure(__LINE__, backends::load_azure_credentials(config, azure_path),
-                       KARU_ERR_CREDENTIALS, "credential endpoint returned HTTP 400");
+                       KARU_ERR_CREDENTIALS,
+                       "Azure service principal token request returned HTTP 400: invalid_grant");
+    }
+
+    {
+        // The description carries the AADSTS code; its CR LF must not reach
+        // the message.
+        const auto config = frozen({{"AZURE_TENANT_ID", "described"},
+                                    {"AZURE_CLIENT_ID", "app"},
+                                    {"AZURE_CLIENT_SECRET", "secret"},
+                                    {"AZURE_AUTHORITY_HOST", oauth_authority("/oauth/described")}});
+        expect_failure(__LINE__, backends::load_azure_credentials(config, azure_path),
+                       KARU_ERR_CREDENTIALS,
+                       "Azure service principal token request returned HTTP 401: invalid_client: "
+                       "AADSTS7000215: Invalid client secret.  Trace ID: 1");
     }
 
     {
@@ -366,7 +381,8 @@ void azure_service_principal() {
                                     {"AZURE_CLIENT_SECRET", "secret"},
                                     {"AZURE_AUTHORITY_HOST", oauth_authority("/oauth/no-token")}});
         expect_failure(__LINE__, backends::load_azure_credentials(config, azure_path),
-                       KARU_ERR_CREDENTIALS, "credential response has no access_token");
+                       KARU_ERR_CREDENTIALS,
+                       "Azure service principal token request response has no access_token");
     }
 
     {
@@ -374,7 +390,8 @@ void azure_service_principal() {
                                     {"AZURE_CLIENT_ID", "app"},
                                     {"AZURE_CLIENT_SECRET", "secret"},
                                     {"AZURE_AUTHORITY_HOST", "http://127.0.0.1:9"}});
-        expect_transport_failure(__LINE__, backends::load_azure_credentials(config, azure_path));
+        expect_transport_failure(__LINE__, backends::load_azure_credentials(config, azure_path),
+                                 "Azure service principal token request: credential endpoint: ");
     }
 }
 
@@ -541,7 +558,7 @@ void azure_app_service_identity() {
     {
         const auto config = frozen({{"IDENTITY_ENDPOINT", fixture_url("/azure/identity/denied")}});
         expect_failure(__LINE__, backends::load_azure_credentials(config, azure_path),
-                       KARU_ERR_CREDENTIALS, "Azure App Service identity returned HTTP 403");
+                       KARU_ERR_CREDENTIALS, "Azure App Service identity returned HTTP 403: identity denied");
     }
 
     {
@@ -608,7 +625,7 @@ void azure_imds_endpoint() {
     {
         const auto config = frozen({{"IMDS_ENDPOINT", fixture_url("/azure/identity/denied")}});
         expect_failure(__LINE__, backends::load_azure_credentials(config, azure_path),
-                       KARU_ERR_CREDENTIALS, "Azure managed identity endpoint returned HTTP 403");
+                       KARU_ERR_CREDENTIALS, "Azure managed identity endpoint returned HTTP 403: identity denied");
     }
 
     {

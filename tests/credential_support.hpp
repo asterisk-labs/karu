@@ -54,6 +54,10 @@ void set_fixture_port(int port);
 // per-provider reset implementations that can silently accept stale requests.
 [[nodiscard]] std::string fixture_request_body(int line, std::string_view route);
 void reset_fixture_requests(int line);
+// The most recent logged request for a route, and one of its fields: "path",
+// "method", "body" or a lowercase header name.
+[[nodiscard]] std::string last_request(std::string_view route);
+[[nodiscard]] std::string request_field(std::string_view entry, std::string_view name);
 
 // Convenience builders used by the per-provider suites.
 [[nodiscard]] ConfigBuilder empty_builder();
