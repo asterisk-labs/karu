@@ -158,6 +158,7 @@ Hugging Face and HTTP specifics:
 | `AWS IAM Identity Center profiles require a custom credential provider` | SSO profile; export short-lived keys or use a callback backed by the AWS SDK |
 | `AWS credential_process exceeded the request timeout` (status `timed out`) | helper slower than `KARU_REQUEST_TIMEOUT`, or waiting for interactive login |
 | `AWS credential_process exited with status 1`, `... returned more than 1 MiB`, `... response is incomplete` | run the command by hand; it must print JSON with `AccessKeyId` and `SecretAccessKey` |
+| `AWS credential_process Expiration is not an ISO 8601 time` | print `Expiration` as `2026-11-30T12:00:00Z`, or omit it for long-term keys |
 | `AWS_CONTAINER_CREDENTIALS_FULL_URI must use HTTPS or a loopback/ECS host` | plain HTTP to another host is refused |
 | `/vsisource/account/product/key: Source profile 'source-coop' was not found` | signing was requested (a `SOURCE_*` credential option or `SOURCE_NO_SIGN_REQUEST=NO`) but no profile exists; run `source-coop login` |
 | `GOOGLE_APPLICATION_CREDENTIALS has unsupported type '...'` | only `service_account`, `authorized_user` and `external_account` |

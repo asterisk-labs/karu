@@ -139,6 +139,13 @@ credentials_from_aws_profile(const AwsProfile& profile, std::string_view label,
                 RequestError{KARU_ERR_CREDENTIALS,
                              std::string(label) + " credential_process response is incomplete"});
         }
+        // Without Expiration the credentials are long-term. A malformed one
+        // must not read as "never expires".
+        if (result.expires_at == 0 && json_string(*output, "Expiration")) {
+            return std::unexpected(RequestError{
+                KARU_ERR_CREDENTIALS,
+                std::string(label) + " credential_process Expiration is not an ISO 8601 time"});
+        }
         result.region = profile.value("region");
         return result;
     }

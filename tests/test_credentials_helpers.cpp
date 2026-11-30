@@ -1159,8 +1159,8 @@ void test_aws_json_credentials() {
         EQS(nothing.session_token, "");
         EQ(nothing.expires_at, 0);
     }
-    // credential_process may omit Expiration, and aws_json_credentials still
-    // reads an unparseable one the same way.
+    // The parser reads a missing and an unparsable Expiration alike; the
+    // credential_process loader tells them apart.
     const ProviderCredentials bad_expiry = backends::aws_json_credentials(
         R"({"AccessKeyId":"A","SecretAccessKey":"S","Expiration":"garbage"})");
     EQ(bad_expiry.expires_at, 0);
@@ -1267,6 +1267,19 @@ void test_credential_process() {
         helper_timeout);
     expect_error(__LINE__, incomplete, KARU_ERR_CREDENTIALS,
                  "AWS credential_process response is incomplete");
+
+    auto bad_expiration = backends::credentials_from_aws_profile(
+        profile_with("credential_process", credential_process_command("bad-expiration")), "AWS",
+        helper_timeout);
+    expect_error(__LINE__, bad_expiration, KARU_ERR_CREDENTIALS,
+                 "AWS credential_process Expiration is not an ISO 8601 time");
+
+    auto long_term = backends::credentials_from_aws_profile(
+        profile_with("credential_process", credential_process_command("long-term")), "AWS",
+        helper_timeout);
+    OK(long_term.has_value());
+    if (long_term)
+        EQ(long_term->expires_at, 0);
 
     auto not_a_document = backends::credentials_from_aws_profile(
         profile_with("credential_process", "echo hello"), "AWS", helper_timeout);

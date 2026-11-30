@@ -115,6 +115,19 @@ bool run_credential_helper(int argc, char** argv, int& exit_code) {
         exit_code = 0;
         return true;
     }
+    if (mode == "bad-expiration") {
+        std::fputs(R"({"Version":1,"AccessKeyId":"AKIAHELPER",)"
+                   R"("SecretAccessKey":"helper-secret","Expiration":"tomorrow"})",
+                   stdout);
+        exit_code = 0;
+        return true;
+    }
+    if (mode == "long-term") {
+        std::fputs(R"({"Version":1,"AccessKeyId":"AKIAHELPER","SecretAccessKey":"helper-secret"})",
+                   stdout);
+        exit_code = 0;
+        return true;
+    }
     if (mode == "no-key") {
         std::fputs(R"({"Version":1,"SecretAccessKey":"helper-secret"})", stdout);
         exit_code = 0;

@@ -4,6 +4,11 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- A `credential_process` `Expiration` that is not an ISO 8601 time fails with
+  `KARU_ERR_CREDENTIALS` instead of keeping the credentials as if they never expired.
+
 ## [0.6.0] - 2026-11-30
 
 ### Added

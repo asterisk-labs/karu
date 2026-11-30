@@ -75,7 +75,8 @@ Native chain, first match wins:
    own process group) or `%COMSPEC% /D /S /C` (Windows, inside a job object). It is
    killed when `KARU_REQUEST_TIMEOUT` expires (status `KARU_TIMEOUT`), its output is
    capped at 1 MiB, and it must print `AccessKeyId`, `SecretAccessKey`, optional
-   `SessionToken` or `Token`, and optional `Expiration`.
+   `SessionToken` or `Token`, and optional `Expiration`. An `Expiration` that is not
+   an ISO 8601 time fails instead of reading as long-term.
 6. Static keys in the profile: `aws_access_key_id`, `aws_secret_access_key`,
    `aws_session_token`.
 7. Container credentials: `AWS_CONTAINER_CREDENTIALS_FULL_URI` (HTTPS anywhere, HTTP only
