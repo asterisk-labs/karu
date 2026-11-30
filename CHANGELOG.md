@@ -4,6 +4,8 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-11-30
+
 ### Fixed
 
 - A `credential_process` `Expiration` that is not an ISO 8601 time fails with
@@ -222,7 +224,8 @@ Notable user-visible changes are recorded here.
 
 First public release.
 
-[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/asterisk-labs/karu/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/asterisk-labs/karu/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/asterisk-labs/karu/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/asterisk-labs/karu/compare/v0.4.0...v0.5.0
