@@ -411,13 +411,23 @@ void test_batch_across_fork() {
             code |= 2;
         karu_batch_free(batch);
 #ifndef KARU_TEST_THREAD_SANITIZER
-        // TSan cannot create threads after fork; other builds check engine recreation.
-        std::array<unsigned char, 64> buffer{};
-        karu_req request{local, 1000, buffer.size(), buffer.data(), nullptr, nullptr};
-        if (karu_client_fetch(client, &request, 1) != KARU_OK ||
-            std::memcmp(buffer.data(), data.data() + 1000, buffer.size()) != 0) {
+        // TSan cannot create threads after fork; other builds recreate the engine
+        // from two threads at once. This is a smoke test: a lost race in
+        // acquire_engine() is not reliably visible from here.
+        std::atomic<int> failed{0};
+        const auto fetch = [&] {
+            std::array<unsigned char, 64> buffer{};
+            karu_req request{local, 1000, buffer.size(), buffer.data(), nullptr, nullptr};
+            if (karu_client_fetch(client, &request, 1) != KARU_OK ||
+                std::memcmp(buffer.data(), data.data() + 1000, buffer.size()) != 0) {
+                failed.fetch_add(1);
+            }
+        };
+        std::thread other(fetch);
+        fetch();
+        other.join();
+        if (failed.load() != 0)
             code |= 4;
-        }
 #endif
         ::_exit(code);
     }

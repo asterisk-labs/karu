@@ -52,6 +52,7 @@ Notable user-visible changes are recorded here.
   top-level key, and treat an unparsable STS or GCS expiration as an error.
 - On Windows, files Karu opens are no longer inherited by child processes, and a
   credential helper inherits only its own pipes and stdin.
+- A forked child no longer races when two threads start reading at once.
 
 ## [0.5.1] - 2026-11-29
 
