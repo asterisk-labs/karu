@@ -4,6 +4,8 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-11-30
+
 ### Added
 
 - GCS `external_account` files send `credential_source.headers` with a URL subject
@@ -215,7 +217,8 @@ Notable user-visible changes are recorded here.
 
 First public release.
 
-[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/asterisk-labs/karu/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/asterisk-labs/karu/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/asterisk-labs/karu/compare/v0.4.0...v0.5.0
 [0.4.0]: https://github.com/asterisk-labs/karu/compare/v0.3.0...v0.4.0

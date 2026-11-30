@@ -2,7 +2,7 @@
 
 The stable boundary is `include/karu/karu.h`; its implementation is `src/karu.cpp`.
 The examples below compile with `-std=c11 -Wall -Wextra -Wpedantic -Werror` against an
-installed karu 0.5.1 and ran on local files, `tests/http_server.py` and `hf://`.
+installed karu 0.6.0 and ran on local files, `tests/http_server.py` and `hf://`.
 
 ## Contents
 
