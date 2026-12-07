@@ -19,6 +19,7 @@ int main() {
     test_source_request();
     test_renewable_callback_cache();
     test_local_engine();
+    test_long_local_paths();
     test_windows_allocations_and_errors();
     test_batch_lifetimes_and_concurrency();
     test_batch_across_fork();

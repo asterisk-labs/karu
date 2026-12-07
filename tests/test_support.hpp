@@ -66,6 +66,7 @@ void test_hugging_face_request();
 void test_source_request();
 void test_renewable_callback_cache();
 void test_local_engine();
+void test_long_local_paths();
 void test_windows_allocations_and_errors();
 void test_batch_lifetimes_and_concurrency();
 void test_batch_across_fork();

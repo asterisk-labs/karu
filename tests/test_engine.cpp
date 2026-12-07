@@ -913,4 +913,96 @@ void test_cpp_facade() {
     }
 }
 
+void test_long_local_paths() {
+    SECTION("local paths past MAX_PATH");
+    namespace fs = std::filesystem;
+    using karu::os::long_path;
+#ifdef _WIN32
+    // Only paths CreateDirectoryW would refuse gain the prefix, and they are made absolute first.
+    const std::wstring name(250, L'x');
+    OK(long_path(LR"(C:\short\a.bin)") == fs::path(LR"(C:\short\a.bin)"));
+    OK(long_path(L"C:/a/../" + name).native() == LR"(\\?\C:\)" + name);
+    OK(long_path(L"//server/share/" + name).native() == LR"(\\?\UNC\server\share\)" + name);
+    OK(long_path(LR"(\\?\C:\)" + name).native() == LR"(\\?\C:\)" + name);
+#else
+    OK(long_path("/" + std::string(300, 'x')) == fs::path("/" + std::string(300, 'x')));
+#endif
+
+    // The file path takes about 300 characters past the temporary directory, as a
+    // TACO level file under a 247-byte folder does; no component passes 255 bytes.
+    const fs::path root =
+        fs::temp_directory_path() / ("karu_long_" + std::to_string(karu::os::pid()));
+    const fs::path outer = root / std::string(120, 'd');
+    const fs::path inner = outer / std::string(120, 'e');
+    const fs::path file = inner / (std::string(40, 'f') + ".bin");
+    const fs::path copy = inner / (std::string(40, 'c') + ".bin");
+    OK(file.native().size() > 300);
+    std::error_code error;
+    for (const fs::path& directory : {root, outer, inner}) {
+        fs::create_directory(long_path(directory), error);
+        OK(!error);
+    }
+    std::vector<unsigned char> data(4096);
+    for (std::size_t index = 0; index < data.size(); ++index)
+        data[index] = static_cast<unsigned char>(index * 13 + 5);
+    {
+        std::ofstream output(long_path(file), std::ios::binary);
+        output.write(reinterpret_cast<const char*>(data.data()),
+                     static_cast<std::streamsize>(data.size()));
+        OK(output.good());
+    }
+    const auto utf8 = [](const std::u8string& text) {
+        return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+    };
+
+    auto config = karu::Config::empty();
+    OK(config.has_value());
+    if (!config)
+        return;
+    auto client = karu::Client::create(*config);
+    OK(client.has_value());
+    if (!client)
+        return;
+    for (const std::string& name : {utf8(file.u8string()), utf8(file.generic_u8string()),
+                                    "file://" + utf8(file.generic_u8string())}) {
+        auto object = karu::Object::parse(name);
+        OK(object.has_value());
+        if (!object)
+            continue;
+        auto info = client->stat(*object);
+        OK(info.has_value() && info->size == data.size());
+        auto range = client->read(*object, 1000, 16);
+        OK(range.has_value() && std::memcmp(range->data(), data.data() + 1000, 16) == 0);
+        std::array<std::byte, 8> head{};
+        std::array<std::byte, 8> tail{};
+        auto ends = client->read_ends(*object, head, tail);
+        OK(ends.has_value() && ends->size == data.size());
+        OK(std::memcmp(head.data(), data.data(), head.size()) == 0);
+        OK(std::memcmp(tail.data(), data.data() + data.size() - tail.size(), tail.size()) == 0);
+    }
+
+    // A download publishes beside a long destination.
+    auto object = karu::Object::parse(utf8(file.generic_u8string()));
+    OK(object.has_value());
+    if (object) {
+        const karu::DownloadOptions options{
+            .chunk_size = 1000, .parallelism = 2, .overwrite = false};
+        auto downloaded = client->download(*object, utf8(copy.generic_u8string()), options);
+        OK(downloaded.has_value() && downloaded->size == data.size());
+        auto again = client->download(*object, utf8(copy.generic_u8string()), options);
+        OK(!again.has_value() &&
+           again.error().message.find("destination already exists") != std::string::npos);
+        auto replaced = client->download(*object, utf8(copy.generic_u8string()),
+                                         {.chunk_size = 1000, .parallelism = 2, .overwrite = true});
+        OK(replaced.has_value());
+        std::ifstream input(long_path(copy), std::ios::binary);
+        const std::vector<unsigned char> copied((std::istreambuf_iterator<char>(input)),
+                                                std::istreambuf_iterator<char>());
+        OK(copied == data);
+    }
+
+    for (const fs::path& path : {copy, file, inner, outer, root})
+        fs::remove(long_path(path), error);
+}
+
 } // namespace karu::test

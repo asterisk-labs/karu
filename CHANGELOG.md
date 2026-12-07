@@ -12,6 +12,12 @@ Notable user-visible changes are recorded here.
   on the workers, and checks that each one reaches the caller as `KARU_ERR_NOMEM`
   and leaves the client usable.
 
+### Fixed
+
+- On Windows, local files and download destinations whose path reaches 260 characters
+  open through the `\\?\` form instead of failing with "The system cannot find the path
+  specified".
+
 ## [0.6.1] - 2026-11-30
 
 ### Fixed
