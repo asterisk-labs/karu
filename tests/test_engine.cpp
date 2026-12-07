@@ -919,11 +919,11 @@ void test_long_local_paths() {
     using karu::os::long_path;
 #ifdef _WIN32
     // Only paths CreateDirectoryW would refuse gain the prefix, and they are made absolute first.
-    const std::wstring name(250, L'x');
+    const std::wstring leaf(250, L'x');
     OK(long_path(LR"(C:\short\a.bin)") == fs::path(LR"(C:\short\a.bin)"));
-    OK(long_path(L"C:/a/../" + name).native() == LR"(\\?\C:\)" + name);
-    OK(long_path(L"//server/share/" + name).native() == LR"(\\?\UNC\server\share\)" + name);
-    OK(long_path(LR"(\\?\C:\)" + name).native() == LR"(\\?\C:\)" + name);
+    OK(long_path(L"C:/a/../" + leaf).native() == LR"(\\?\C:\)" + leaf);
+    OK(long_path(L"//server/share/" + leaf).native() == LR"(\\?\UNC\server\share\)" + leaf);
+    OK(long_path(LR"(\\?\C:\)" + leaf).native() == LR"(\\?\C:\)" + leaf);
 #else
     OK(long_path("/" + std::string(300, 'x')) == fs::path("/" + std::string(300, 'x')));
 #endif
