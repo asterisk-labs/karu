@@ -4,6 +4,10 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, a variable set after load by another C runtime, such as Python's or R's, is read.
+
 ## [0.6.2] - 2026-12-07
 
 ### Added

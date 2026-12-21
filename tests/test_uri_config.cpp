@@ -7,6 +7,10 @@
 #include <filesystem>
 #include <string>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace karu::test {
 
 void test_uri_identity() {
@@ -135,6 +139,15 @@ void test_config_precedence() {
 
     auto snapshot = must_freeze(builder);
     EQS(snapshot.option("/vsis3/a/k", "AWS_S3_ENDPOINT"), "env-s3.test");
+
+#ifdef _WIN32
+    // Python and R write variables through their own C runtime, which updates
+    // the process environment but not the copy Karu's runtime took at startup.
+    SetEnvironmentVariableW(L"AWS_ENDPOINT_URL_S3", L"process-\u00e9.test");
+    karu::ConfigBuilder process(true);
+    SetEnvironmentVariableW(L"AWS_ENDPOINT_URL_S3", nullptr);
+    EQS(must_freeze(process).option("/vsis3/a/k", "AWS_S3_ENDPOINT"), "process-\xc3\xa9.test");
+#endif
 
     OK(builder.set("AWS_ENDPOINT_URL", "explicit.test"));
     OK(builder.set_path("s3://a/", "AWS_ENDPOINT_URL_S3", "bucket.test"));
