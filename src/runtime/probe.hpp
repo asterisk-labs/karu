@@ -40,7 +40,7 @@ struct RangeReply {
     std::uint64_t got = 0;
     // Strong entity tag with its quotes, or empty.
     std::string etag;
-    // The server ignored the suffix of a longer object and nothing was stored.
+    // The server ignored or refused the suffix, so the tail was not stored.
     bool suffix_ignored = false;
     RangeStats stats{};
 };

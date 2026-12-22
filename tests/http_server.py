@@ -316,7 +316,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         range_header = self.headers.get("Range", "")
         if_match = self.headers.get("If-Match")
         Handler.ends_requests.setdefault(path, []).append((range_header, if_match or ""))
-        data = {"short": DATA[:50], "empty": b""}.get(scenario, DATA)
+        data = {"short": DATA[:50], "empty": b"", "refused-suffix-empty": b""}.get(scenario, DATA)
         suffix = range_header.startswith("bytes=-")
         etag = '"e2"' if scenario == "changed" and suffix else '"e1"'
         # Azure answers a suffix range with the whole blob.
@@ -324,6 +324,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             suffix and (scenario == "no-suffix" or path.startswith("/container/"))
         ):
             self.reply(200, data, ETag=etag)
+            return
+        if suffix and scenario.startswith("refused-suffix"):
+            self.reply(501, b"Unsupported client range")
             return
         if if_match not in (None, etag):
             self.reply(412, b"changed", ETag=etag)
@@ -352,6 +355,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/ends/object": [head, suffix],
             "/ends/no-suffix": [head, suffix, tail],
             "/ends/whole": [head, suffix, tail],
+            "/ends/refused-suffix": [head, suffix, ("bytes=0-0", ""), tail],
             "/ends/window": [("bytes=100-119", ""), ("bytes=130-149", "")],
             "/ends/inside": [("bytes=100-149", "")],
             "/container/ends/azure": [head, tail],

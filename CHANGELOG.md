@@ -25,6 +25,7 @@ Notable user-visible changes are recorded here.
 
 - Downloads without an `ETag` stop when the size of the object changes.
 - A `200` shorter than the object it announces is an error.
+- `karu_client_read_ends` works with GitHub release files.
 - A resumed read restarts when the server stops sending the `ETag`.
 - The request timeout no longer counts time spent in a queue.
 - Expired S3 credentials answered with `400`, and expired Azure keys, are renewed.

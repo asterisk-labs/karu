@@ -590,7 +590,7 @@ int main(int argc, char** argv) {
     check_bytes(head, 0, "head contents");
     check_bytes(tail, 3996, "tail contents");
     check(ends_verdict("/ends/object"), "head and suffix go out together");
-    for (const char* ignored_suffix : {"/ends/no-suffix", "/ends/whole"}) {
+    for (const char* ignored_suffix : {"/ends/no-suffix", "/ends/whole", "/ends/refused-suffix"}) {
         head.fill(0);
         tail.fill(0);
         check(read_ends(client, base + ignored_suffix, head, tail, ends) == KARU_OK &&
@@ -600,6 +600,14 @@ int main(int argc, char** argv) {
         check_bytes(tail, 3996, "tail contents when the suffix is ignored");
         check(ends_verdict(ignored_suffix), "the tail by offset carries the head's ETag");
     }
+    tail.fill(0);
+    check(read_ends(client, base + "/ends/refused-suffix-only", {}, tail, ends) == KARU_OK &&
+              ends.size == 4096,
+          "a refused suffix without a head still finds the size");
+    check_bytes(tail, 3996, "tail contents without a head");
+    check(read_ends(client, base + "/ends/refused-suffix-empty", {}, tail, ends) == KARU_OK &&
+              ends.size == 0,
+          "a refused suffix of an empty object");
     check(read_ends(client, base + "/ends/changed", head, tail, ends) == KARU_ERR_PRECONDITION,
           "ends from two versions fail");
 

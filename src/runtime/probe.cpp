@@ -213,7 +213,7 @@ class Probe {
     CURL* easy_;
     RequestBuilder& request_builder_;
     const ClientOptions& options_;
-    const Wanted& wanted_;
+    Wanted wanted_;
     std::string region_hint_;
     RequestDeadline deadline_;
     RangeStats stats_;
@@ -222,6 +222,7 @@ class Probe {
     int unreachable_attempts_ = 0;
     bool region_retried_ = false;
     bool credentials_retried_ = false;
+    bool suffix_refused_ = false;
 };
 
 Reply Probe::run(CURLSH* share) {
@@ -337,6 +338,14 @@ bool Probe::correct_request(const Attempt& attempt) {
             return true;
         }
     }
+    // Some CDNs, such as that of GitHub releases, implement every range but a
+    // suffix. The first byte still tells the size, and the caller then reads the
+    // tail by offset.
+    if (wanted_.range.suffix && attempt.head.status == 501) {
+        wanted_.range = {0, 1};
+        suffix_refused_ = true;
+        return true;
+    }
     if (!credentials_retried_ &&
         detail::credentials_expired(backend, attempt.head.status, error_body)) {
         request_builder_.invalidate_credentials(locator_, attempt.request.credential_generation);
@@ -402,7 +411,7 @@ std::optional<Reply> Probe::interpret(const Attempt& attempt) const {
                       .first = body.first,
                       .got = body.stored,
                       .etag = std::string(detail::strong_etag(head.etag)),
-                      .suffix_ignored = body.suffix_ignored,
+                      .suffix_ignored = body.suffix_ignored || suffix_refused_,
                       .stats = stats_};
 }
 

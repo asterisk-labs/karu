@@ -160,6 +160,7 @@ count (round trips) with fetched bytes (bandwidth) for the real access pattern.
 | `206` without, or with a malformed or different, `Content-Range` | `KARU_ERR_HTTP`: `Content-Range [0, 15] does not satisfy requested [100, 115]` |
 | `200` to a request starting at offset 0 | the first `length` bytes are kept, the rest drained or aborted |
 | `200` to a request at offset `N > 0`, `N <= KARU_RANGE_FALLBACK_LIMIT` | the first `N` bytes are skipped; success |
+| `200` with a `Content-Range` that is not the whole object, or that cannot be read | `KARU_ERR_HTTP`: `HTTP 200 whose Content-Range is not the whole object` |
 | `200` at offset `N >` the fallback limit | `KARU_ERR_HTTP`: `server ignored Range; refusing to discard 4000 bytes (limit 1024)` |
 | `2xx` whose `Content-Encoding` differs from `x-goog-stored-content-encoding`, or that carries `Warning: 214` | `KARU_ERR_HTTP`: the body is not the stored bytes (GCS decompressive transcoding, a rewriting proxy); never retried |
 | body shorter than announced | curl `CURLE_PARTIAL_FILE`, retried, then `KARU_ERR_NETWORK`: `transfer closed with 500 bytes remaining to read` |
@@ -249,7 +250,8 @@ once attempts run out.
   byte and hold `min(N, size)` bytes. Azure ignores suffix ranges and would send the
   whole blob, so Azure reads the head first and then the tail by offset with `If-Match`.
   A server that answers the suffix with a longer whole object, or with `416` and a
-  nonzero total, gets the same fallback. Bounded windows ask for both ends by offset.
+  nonzero total, gets the same fallback. After a `501` (GitHub releases) a one-byte read
+  finds the size first. Bounded windows ask for both ends by offset.
   Both responses must agree on the size and on strong ETags, or the call returns
   `KARU_ERR_PRECONDITION`.
 
