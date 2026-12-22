@@ -617,17 +617,18 @@ void test_transport_statuses() {
     SECTION("transport status classification");
     karu::Transfer transfer;
     transfer.exchange = std::make_unique<karu::HttpExchange>();
-    transfer.exchange->http_buffers = std::make_unique<karu::HttpBuffers>();
+    transfer.exchange->buffers = std::make_unique<karu::HttpBuffers>();
+    transfer.exchange->http = std::make_unique<karu::HttpRequestOptions>();
     transfer.exchange->request_url = "https://example.test/object";
-    transfer.exchange->http_status = 302;
+    transfer.exchange->head.status = 302;
     OK(!karu::transport::succeeded(transfer, CURLE_OK));
     EQ(karu::transport::failure(transfer, CURLE_OK).status, KARU_ERR_HTTP);
-    transfer.exchange->http_status = 404;
+    transfer.exchange->head.status = 404;
     EQ(karu::transport::failure(transfer, CURLE_OK).status, KARU_ERR_NOT_FOUND);
-    transfer.exchange->http_status = 412;
+    transfer.exchange->head.status = 412;
     EQ(karu::transport::failure(transfer, CURLE_OK).status, KARU_ERR_PRECONDITION);
     transfer.exchange->request_url = "https://example.test/object?token=secret";
-    transfer.exchange->http_status = 404;
+    transfer.exchange->head.status = 404;
     const auto redacted = karu::transport::failure(transfer, CURLE_OK);
     OK(redacted.detail.find("secret") == std::string::npos);
     OK(redacted.detail.find("<redacted>") != std::string::npos);
@@ -635,11 +636,17 @@ void test_transport_statuses() {
     auto transfer_locator = std::make_shared<karu::Locator>();
     transfer_locator->resolved.backend = karu::Backend::S3;
     transfer.locator = std::move(transfer_locator);
-    transfer.exchange->http_status = 403;
+    transfer.exchange->head.status = 403;
     constexpr std::string_view expired = "<Error><Code>ExpiredToken</Code></Error>";
-    std::memcpy(transfer.exchange->http_buffers->error_body.data(), expired.data(), expired.size());
-    transfer.exchange->error_body_size = expired.size();
+    OK(transfer.exchange->buffers->error_body.append(expired));
     OK(karu::transport::detail::credentials_expired(transfer));
+    // A long error page ends the transfer; its start is kept for the message.
+    karu::ErrorBody page;
+    OK(page.append(std::string(karu::transport::kDrainLimit, 'x')));
+    OK(!page.append("x"));
+    EQ(page.text().size(), std::size_t{4096});
+    page.clear();
+    OK(page.append("again") && page.text() == "again");
     using karu::Backend;
     const auto refreshes = [](Backend backend, long status, std::string_view code) {
         return karu::transport::detail::credentials_expired(

@@ -10,6 +10,7 @@
 #include <charconv>
 #include <filesystem>
 #include <limits>
+#include <type_traits>
 
 namespace karu {
 namespace {
@@ -450,75 +451,38 @@ std::expected<ConfigSnapshot, std::string> ConfigBuilder::freeze() const {
             return std::unexpected(prefix + ": " + valid.error());
     }
 
-    const auto global = [&](std::string_view name, std::string_view fallback) {
-        return result.option({}, name, fallback);
+    // ClientOptions holds the defaults. The first invalid option is reported.
+    std::string invalid;
+    const auto read = [&]<typename Integer>(Integer& value, std::string_view name,
+                                            std::type_identity_t<Integer> minimum,
+                                            std::type_identity_t<Integer> maximum) {
+        if (!invalid.empty())
+            return;
+        const std::string text = result.option({}, name, std::to_string(value));
+        if (const auto parsed = parse_integer<Integer>(name, text, minimum, maximum))
+            value = *parsed;
+        else
+            invalid = parsed.error();
     };
-    auto concurrency =
-        parse_integer<int>("KARU_CONCURRENCY", global("KARU_CONCURRENCY", "64"), 1, 4096);
-    if (!concurrency)
-        return std::unexpected(concurrency.error());
-    auto io_threads = parse_integer<int>("KARU_IO_THREADS", global("KARU_IO_THREADS", "4"), 1, 64);
-    if (!io_threads)
-        return std::unexpected(io_threads.error());
-    auto gap =
-        parse_integer<std::uint64_t>("KARU_COALESCE_GAP", global("KARU_COALESCE_GAP", "1048576"), 0,
-                                     std::numeric_limits<std::uint64_t>::max());
-    if (!gap)
-        return std::unexpected(gap.error());
-    auto coalesce_limit = parse_integer<std::uint64_t>("KARU_COALESCE_LIMIT",
-                                                       global("KARU_COALESCE_LIMIT", "67108864"), 1,
-                                                       std::numeric_limits<std::uint64_t>::max());
-    if (!coalesce_limit)
-        return std::unexpected(coalesce_limit.error());
-    auto coalesce_parts = parse_integer<std::size_t>(
-        "KARU_COALESCE_PARTS", global("KARU_COALESCE_PARTS", "1024"), 1, 1048576);
-    if (!coalesce_parts)
-        return std::unexpected(coalesce_parts.error());
-    auto coalesce_amplification = parse_integer<std::uint64_t>(
-        "KARU_COALESCE_AMPLIFICATION", global("KARU_COALESCE_AMPLIFICATION", "16"), 1, 1048576);
-    if (!coalesce_amplification)
-        return std::unexpected(coalesce_amplification.error());
-    auto range_fallback_limit = parse_integer<std::uint64_t>(
-        "KARU_RANGE_FALLBACK_LIMIT", global("KARU_RANGE_FALLBACK_LIMIT", "8388608"), 0,
-        std::numeric_limits<std::uint64_t>::max());
-    if (!range_fallback_limit)
-        return std::unexpected(range_fallback_limit.error());
-    auto attempts =
-        parse_integer<int>("KARU_MAX_ATTEMPTS", global("KARU_MAX_ATTEMPTS", "8"), 1, 16);
-    if (!attempts)
-        return std::unexpected(attempts.error());
-    auto request_timeout = parse_integer<long>("KARU_REQUEST_TIMEOUT",
-                                               global("KARU_REQUEST_TIMEOUT", "120"), 0, 86400);
-    if (!request_timeout)
-        return std::unexpected(request_timeout.error());
-    auto connect =
-        parse_integer<long>("KARU_CONNECT_TIMEOUT", global("KARU_CONNECT_TIMEOUT", "30"), 1, 3600);
-    if (!connect)
-        return std::unexpected(connect.error());
-    auto low_time =
-        parse_integer<long>("KARU_LOW_SPEED_TIME", global("KARU_LOW_SPEED_TIME", "60"), 0, 3600);
-    if (!low_time)
-        return std::unexpected(low_time.error());
-    auto low_limit =
-        parse_integer<long>("KARU_LOW_SPEED_LIMIT", global("KARU_LOW_SPEED_LIMIT", "1024"), 0,
-                            std::numeric_limits<long>::max());
-    if (!low_limit)
-        return std::unexpected(low_limit.error());
+    constexpr auto any_size = std::numeric_limits<std::uint64_t>::max();
+    ClientOptions& client = result.client_;
+    read(client.concurrency, "KARU_CONCURRENCY", 1, 4096);
+    read(client.io_threads, "KARU_IO_THREADS", 1, 64);
+    read(client.coalesce_gap, "KARU_COALESCE_GAP", 0, any_size);
+    read(client.coalesce_limit, "KARU_COALESCE_LIMIT", 1, any_size);
+    read(client.coalesce_parts, "KARU_COALESCE_PARTS", 1, 1048576);
+    read(client.coalesce_amplification, "KARU_COALESCE_AMPLIFICATION", 1, 1048576);
+    read(client.range_fallback_limit, "KARU_RANGE_FALLBACK_LIMIT", 0, any_size);
+    read(client.max_attempts, "KARU_MAX_ATTEMPTS", 1, 16);
+    read(client.request_timeout_seconds, "KARU_REQUEST_TIMEOUT", 0, 86400);
+    read(client.connect_timeout_seconds, "KARU_CONNECT_TIMEOUT", 1, 3600);
+    read(client.low_speed_time_seconds, "KARU_LOW_SPEED_TIME", 0, 3600);
+    read(client.low_speed_limit, "KARU_LOW_SPEED_LIMIT", 0, std::numeric_limits<long>::max());
+    if (!invalid.empty())
+        return std::unexpected(std::move(invalid));
 
-    result.client_ = ClientOptions{.concurrency = *concurrency,
-                                   .io_threads = *io_threads,
-                                   .coalesce_gap = *gap,
-                                   .coalesce_limit = *coalesce_limit,
-                                   .coalesce_parts = *coalesce_parts,
-                                   .coalesce_amplification = *coalesce_amplification,
-                                   .range_fallback_limit = *range_fallback_limit,
-                                   .max_attempts = *attempts,
-                                   .request_timeout_seconds = *request_timeout,
-                                   .connect_timeout_seconds = *connect,
-                                   .low_speed_time_seconds = *low_time,
-                                   .low_speed_limit = *low_limit};
     result.http_ = result.compute_http_options();
-    const std::string headers = global("KARU_HTTP_HEADERS", {});
+    const std::string headers = result.option({}, "KARU_HTTP_HEADERS");
     result.has_configured_headers_ = !headers.empty();
     result.configured_headers_ = parse_configured_headers(headers);
     return result;

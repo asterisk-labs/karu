@@ -1,4 +1,5 @@
 #include "backends/credentials.hpp"
+#include "curl_options.hpp"
 #include "karu/karu.h"
 #include "test_support.hpp"
 
@@ -115,19 +116,19 @@ int main(int argc, char** argv) {
     }
     options.ca_bundle = (root / "untrusted.pem").string();
     const std::string directory = (root / "certs").string();
-    OK(karu::backends::has_hashed_certificates(directory.c_str()));
-    if (karu::backends::running_curl_ca_support().tls.starts_with("OpenSSL/")) {
+    OK(karu::has_hashed_certificates(directory.c_str()));
+    if (karu::running_curl_ca_support().tls.starts_with("OpenSSL/")) {
         options.ca_path = directory;
         check_requests(url, options, true);
     }
     const std::string invalid = (root / "invalid").string();
     fs::create_directory(invalid);
-    OK(!karu::backends::has_hashed_certificates(invalid.c_str()));
+    OK(!karu::has_hashed_certificates(invalid.c_str()));
     std::ofstream(fs::path(invalid) / "01234567.0") << "not a certificate";
-    OK(!karu::backends::has_hashed_certificates(invalid.c_str()));
+    OK(!karu::has_hashed_certificates(invalid.c_str()));
     fs::copy_file(root / "trusted.pem", fs::path(invalid) / "12345678.0");
-    OK(!karu::backends::has_hashed_certificates(invalid.c_str()));
-    OK(!karu::backends::has_hashed_certificates(nullptr));
+    OK(!karu::has_hashed_certificates(invalid.c_str()));
+    OK(!karu::has_hashed_certificates(nullptr));
     std::printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

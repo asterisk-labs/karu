@@ -71,6 +71,9 @@ std::string logged_read(const std::vector<std::pair<const char*, std::string>>& 
 
 // tests/test_tls.cpp covers the CA options, which plain HTTP never uses.
 void proxy_and_user_agent_options() {
+    // These would keep libcurl away from any proxy.
+    const ScopedEnvironment lower_bypass{"no_proxy", nullptr};
+    const ScopedEnvironment upper_bypass{"NO_PROXY", nullptr};
     // The host does not exist, so only the proxy can have answered.
     const std::string proxied = logged_read(
         {{"KARU_HTTP_PROXY", fixture_url("")}, {"KARU_HTTP_PROXY_CREDENTIALS", "user:secret"}},

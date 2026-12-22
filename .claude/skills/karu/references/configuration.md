@@ -161,7 +161,7 @@ Tuning notes:
   available. Only that directory's certificates are trusted. Otherwise, libcurl
   7.87+ uses the available bundle without its default directory to enable caching.
   `KARU_HTTP_CA_PATH` preserves directory trust. Other TLS backends are unchanged.
-  See `ca_default_to_clear` in `src/backends/credentials.cpp`.
+  See `ca_default_to_clear` in `src/curl_options.cpp`.
 - The bundle cache lasts up to 24 hours; bundle updates may wait until it expires.
 - Credential endpoints (STS, OAuth, metadata services) use the same CA, proxy,
   User-Agent and HTTP version settings, except that loopback and link-local ones never use

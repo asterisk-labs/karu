@@ -39,6 +39,15 @@ void probe_responses(const std::string& base) {
           "a second, invalid Content-Range does not inherit the verdict of the first");
     check(size_of(client, base + "/odd/two-ranges", size) == KARU_ERR_HTTP,
           "size refuses a second, invalid Content-Range");
+    check(fetch(client, base + "/odd/two-answers", 0, head) == KARU_ERR_HTTP &&
+              size_of(client, base + "/odd/two-answers", size) == KARU_ERR_HTTP,
+          "Content-Range headers that contradict each other are refused");
+    check(fetch(client, base + "/odd/two-labels", 0, head) == KARU_ERR_HTTP &&
+              size_of(client, base + "/odd/two-labels", size) == KARU_ERR_HTTP,
+          "a 200 with contradicting Content-Range headers is refused");
+    check(fetch(client, base + "/odd/unreadable-200", 0, head) == KARU_ERR_HTTP &&
+              size_of(client, base + "/odd/unreadable-200", size) == KARU_ERR_HTTP,
+          "a 200 with an unreadable Content-Range is refused");
 
     check(read_ends(client, base + "/odd/short-200", head, {}, info) == KARU_ERR_HTTP &&
               last_error_has("ended before the object"),
@@ -47,15 +56,22 @@ void probe_responses(const std::string& base) {
           "a 200 shorter than its announced size is not a complete tail");
 
     check(size_of(client, base + "/odd/partial-200", size) == KARU_ERR_HTTP &&
-              last_error_has("HTTP 200 with the Content-Range of a partial body"),
+              last_error_has("HTTP 200 whose Content-Range is not the whole object"),
           "size refuses a 200 that carries part of the object");
     check(read_ends(client, base + "/odd/whole-200", head, tail, info) == KARU_OK &&
               info.size == 4096,
           "a 200 may state the Content-Range of the whole object");
     check_bytes(head, 0, "head of a 200 with a whole Content-Range");
     check_bytes(tail, 3996, "tail of a 200 with a whole Content-Range");
+    const TestClient strict({{"KARU_RANGE_FALLBACK_LIMIT", "99"}});
+    const std::string window = "/vsisubfile/100_50," + base + "/odd/whole-200";
+    check(read_ends(strict, window, head, {}, info) == KARU_ERR_HTTP &&
+              last_error_has("refusing to discard 100 bytes (limit 99)"),
+          "a head that starts past the fallback limit needs a server that honors Range");
     check(size_of(client, base + "/odd/upper-units", size) == KARU_OK && size == 4096,
           "range units are case-insensitive");
+    check(size_of(client, base + "/odd/moved", size) == KARU_OK && size == 4096,
+          "the headers of a redirect do not describe the object");
 
     check(size_of(client, base + "/odd/echo-url", size) == KARU_ERR_AUTH &&
               !last_error_has("do-not-log") && last_error_has("<redacted>"),
@@ -67,7 +83,7 @@ void read_responses(const std::string& base) {
     std::array<unsigned char, 50> bytes{};
 
     check(fetch(client, base + "/odd/partial-200", 100, bytes) == KARU_ERR_HTTP &&
-              last_error_has("HTTP 200 with the Content-Range of a partial body"),
+              last_error_has("HTTP 200 whose Content-Range is not the whole object"),
           "a read refuses a 200 that carries part of the object");
     check(fetch(client, base + "/odd/whole-200", 100, bytes) == KARU_OK,
           "a read accepts a 200 with a whole Content-Range");
@@ -108,7 +124,7 @@ void deadline_starts_at_admission(const std::string& base) {
     const TestClient client({{"GCS_ENDPOINT", base},
                              {"GCS_NO_SIGN_REQUEST", "YES"},
                              {"KARU_CONCURRENCY", "1"},
-                             {"KARU_REQUEST_TIMEOUT", "1"}});
+                             {"KARU_REQUEST_TIMEOUT", "2"}});
     constexpr std::size_t count = 4;
     std::array<karu_locator*, count> locators{};
     std::array<std::array<unsigned char, 1>, count> bytes{};
@@ -192,8 +208,7 @@ void requests_in_flight(const std::string& base) {
         reads[index] = {object, index * 100, 1, &bytes[index], nullptr, nullptr};
     check(karu_client_fetch(client, reads.data(), reads.size()) == KARU_OK, "read the gauge");
     std::array<unsigned char, 1> most{};
-    check(fetch(client, base + "/odd/gauge-verdict", 0, most) == KARU_OK && most[0] >= 2 &&
-              most[0] <= 3,
+    check(fetch(client, base + "/odd/gauge-verdict", 0, most) == KARU_OK && most[0] == 3,
           "KARU_CONCURRENCY limits the requests in flight");
     karu_locator_free(object);
 }

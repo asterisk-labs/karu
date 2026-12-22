@@ -28,15 +28,20 @@ set(KARU_CORE_SOURCES
     src/config.cpp
     src/uri.cpp
     src/error.cpp
+    src/curl_options.cpp
     src/download.cpp
     src/credential_cache.cpp
     src/request_builder.cpp
     src/runtime/batch.cpp
     src/runtime/local_file.cpp
     src/runtime/planner.cpp
+    src/runtime/response_head.cpp
     src/runtime/transport.cpp
     src/runtime/http_response.cpp
+    src/runtime/probe.cpp
     src/runtime/engine.cpp
+    src/runtime/engine_http.cpp
+    src/runtime/engine_probe.cpp
     src/runtime/resolver.cpp
     src/karu.cpp
 )

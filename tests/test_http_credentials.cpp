@@ -125,6 +125,7 @@ void lookup_counts_towards_the_timeout(const std::string& base) {
     Gate gate;
     const GatedClient client(base, gate, "1");
     std::thread release([&] {
+        wait_for_lookup(gate);
         std::this_thread::sleep_for(std::chrono::milliseconds(1200));
         gate.open.store(true);
     });
@@ -168,7 +169,7 @@ void shared_failure(const std::string& base) {
 // Path options give two buckets of one client their own keys.
 void keys_of_each_bucket(const std::string& base) {
     karu_config* config = nullptr;
-    check(karu_config_create(&config) == KARU_OK, "create a config with the environment");
+    check(karu_config_create_empty(&config) == KARU_OK, "create a config for two buckets");
     check(karu_config_set_option(config, "AWS_S3_ENDPOINT", base.c_str()) == KARU_OK &&
               karu_config_set_option(config, "AWS_VIRTUAL_HOSTING", "NO") == KARU_OK &&
               karu_config_set_option(config, "AWS_REGION", "us-east-1") == KARU_OK,

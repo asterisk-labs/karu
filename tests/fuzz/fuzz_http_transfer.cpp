@@ -1,6 +1,7 @@
 // Gives libcurl the input as the whole answer of a server, through a socket pair,
 // so the header and body callbacks run as they do in a read.
 #include "request_builder.hpp"
+#include "runtime/probe.hpp"
 #include "runtime/transport.hpp"
 
 #include <algorithm>
@@ -107,7 +108,7 @@ void read(std::string_view response, bool merged) {
     transfer.exchange = std::make_unique<HttpExchange>();
     HttpExchange& exchange = *transfer.exchange;
     exchange.deadline.start(options().request_timeout_seconds);
-    exchange.http_buffers = std::make_unique<HttpBuffers>();
+    exchange.buffers = std::make_unique<HttpBuffers>();
     if (!transport::ensure_sink(transfer))
         return;
     auto request = requests().prepare(*object(), kOffset, kLength);

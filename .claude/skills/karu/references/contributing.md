@@ -33,9 +33,14 @@ src/error.{hpp,cpp}            thread-local 512-byte message buffer
 src/platform.{hpp,cpp}         process id, UTF-8 paths, positional file reads, atomic output files
 src/process.{hpp,cpp}          credential_process runner (posix_spawn, CreateProcess plus job object)
 src/text.hpp                   concat, redact_url
+src/curl_options.{hpp,cpp}     curl setup shared by reads and credential requests: TLS, proxy, headers
 src/runtime/planner.*          validation, grouping, coalescing into Transfer and Part
-src/runtime/engine.*           event loops, file and credential workers, retries, cancellation, size
-src/runtime/transport.*        curl easy setup, header and body callbacks, scatter, size probe
+src/runtime/engine.*           start and stop, submit, cancel, file and credential workers
+src/runtime/engine_http.cpp    the I/O threads: start, complete and retry HTTP transfers
+src/runtime/engine_probe.cpp   sizes and object ends, on the caller's thread
+src/runtime/transport.*        curl setup, callbacks and resume of a batched read
+src/runtime/probe.*            one synchronous ranged GET with its retries
+src/runtime/response_head.*    status line and headers, for both kinds of request
 src/runtime/local_file.*       local reads and copies
 src/runtime/resolver.*         background DNS lookups and address rotation
 src/runtime/http_response.*    status mapping, transient classification, Retry-After, backoff

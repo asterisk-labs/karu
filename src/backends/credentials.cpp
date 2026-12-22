@@ -1,5 +1,6 @@
 #include "credentials.hpp"
 
+#include "../curl_options.hpp"
 #include "../platform.hpp"
 #include "../text.hpp"
 #include "url.hpp"
@@ -14,7 +15,6 @@
 #include <fstream>
 #include <limits>
 #include <memory>
-#include <openssl/pem.h>
 #include <ranges>
 #include <span>
 #include <sstream>
@@ -298,6 +298,10 @@ std::string failed_response(const HttpResponse& response) {
     return concat("HTTP ", response.status, ": ", detail);
 }
 
+RequestError refused_by(std::string_view source, const HttpResponse& response) {
+    return {KARU_ERR_CREDENTIALS, concat(source, " returned ", failed_response(response))};
+}
+
 namespace {
 
 constexpr int kCredentialAttempts = 3;
@@ -326,240 +330,96 @@ std::size_t collect_body(char* data, std::size_t size, std::size_t count,
     return length;
 }
 
-long curl_http_version(HttpVersion version) noexcept {
-    switch (version) {
-    case HttpVersion::Automatic:
-        return CURL_HTTP_VERSION_NONE;
-    case HttpVersion::Http2Tls:
-        return CURL_HTTP_VERSION_2TLS;
-    case HttpVersion::Http2PriorKnowledge:
-        return CURL_HTTP_VERSION_2_PRIOR_KNOWLEDGE;
-    case HttpVersion::Http1_1:
-        return CURL_HTTP_VERSION_1_1;
+} // namespace
+
+namespace {
+
+std::expected<void, std::string> set_method(CURL* easy, const std::string& method,
+                                            std::string_view body) {
+    if (method == "GET")
+        return {};
+    // CURLOPT_POSTFIELDS also makes the request a POST, so a method comes after it.
+    if (method == "POST" || !body.empty()) {
+        if (auto set = set_options(easy, CURLOPT_POSTFIELDS, body.data(), CURLOPT_POSTFIELDSIZE,
+                                   static_cast<long>(body.size()));
+            !set) {
+            return set;
+        }
     }
-    return CURL_HTTP_VERSION_1_1;
+    return method == "POST" ? std::expected<void, std::string>{}
+                            : set_options(easy, CURLOPT_CUSTOMREQUEST, method.c_str());
 }
 
-template <typename Value>
-std::expected<void, RequestError> set_credential_option(CURL* easy, CURLoption option,
-                                                        Value value) {
-    const CURLcode code = curl_easy_setopt(easy, option, value);
-    if (code == CURLE_OK)
-        return {};
-    return std::unexpected(
-        RequestError{KARU_ERR_CREDENTIALS,
-                     std::string("credential endpoint setup: ") + curl_easy_strerror(code)});
-}
-
-template <typename Value, typename... Rest>
-std::expected<void, RequestError> set_credential_options(CURL* easy, CURLoption option, Value value,
-                                                         Rest... rest) {
-    if (auto configured = set_credential_option(easy, option, value); !configured)
-        return configured;
-    if constexpr (sizeof...(rest) == 0)
-        return {};
-    else
-        return set_credential_options(easy, rest...);
+// Metadata and token services throttle bursts of new processes.
+CURLcode perform_with_retries(CURL* easy, HttpResponse& response) {
+    for (int attempt = 1;; ++attempt) {
+        response.body.clear();
+        const CURLcode code = curl_easy_perform(easy);
+        curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &response.status);
+        const bool busy = response.status == 429 || response.status >= 500;
+        if (code != CURLE_OK || !busy || attempt == kCredentialAttempts)
+            return code;
+        std::this_thread::sleep_for(kCredentialRetryDelay * attempt);
+    }
 }
 
 } // namespace
 
-bool has_hashed_certificates(const char* path) {
-    if (path == nullptr)
-        return false;
-    std::error_code error;
-    for (std::filesystem::directory_iterator entry(path, error), end; !error && entry != end;
-         entry.increment(error)) {
-        const std::string name = entry->path().filename().string();
-        if (name.size() != 10 || name[8] != '.' || name[9] != '0' ||
-            !std::all_of(name.begin(), name.begin() + 8, ascii_xdigit))
-            continue;
-        if (!entry->is_regular_file(error) || error) {
-            error.clear();
-            continue;
-        }
-        std::unique_ptr<BIO, decltype(&BIO_free)> file(
-            BIO_new_file(entry->path().string().c_str(), "r"), BIO_free);
-        if (!file)
-            continue;
-        std::unique_ptr<X509, decltype(&X509_free)> certificate(
-            PEM_read_bio_X509(file.get(), nullptr, nullptr, nullptr), X509_free);
-        unsigned long hash = 0;
-        std::from_chars(name.data(), name.data() + 8, hash, 16);
-        if (certificate && X509_subject_name_hash(certificate.get()) == hash)
-            return true;
-    }
-    return false;
-}
-
-const CurlCaSupport& running_curl_ca_support() {
-    static const CurlCaSupport support = [] {
-        CurlCaSupport result;
-        const curl_version_info_data* info = curl_version_info(CURLVERSION_NOW);
-        if (info == nullptr)
-            return result;
-        result.version = info->version_num;
-        result.tls = info->ssl_version != nullptr ? info->ssl_version : "";
-        result.default_ca_path = info->capath != nullptr;
-        std::error_code error;
-        result.default_bundle =
-            info->cainfo != nullptr && std::filesystem::is_regular_file(info->cainfo, error);
-        result.hashed_ca_directory =
-            info->capath != nullptr && has_hashed_certificates(info->capath);
-        return result;
-    }();
-    return support;
-}
-
-// A hashed directory loads certificates on demand. An explicit bundle uses
-// libcurl's CA cache instead, which requires clearing the default directory.
-CaDefault ca_default_to_clear(const HttpRequestOptions& options,
-                              const CurlCaSupport& curl) noexcept {
-    const bool openssl = curl.tls.starts_with("OpenSSL/") || curl.tls.starts_with("LibreSSL/") ||
-                         curl.tls.starts_with("BoringSSL") || curl.tls.starts_with("AWS-LC/") ||
-                         curl.tls.starts_with("quictls/");
-    if (!openssl || !options.ca_path.empty())
-        return CaDefault::none;
-    const bool configured_bundle = !options.ca_bundle.empty() && !options.system_ca_bundle;
-    if (!configured_bundle && curl.hashed_ca_directory)
-        return CaDefault::bundle;
-    if (curl.version >= 0x075700 && curl.default_ca_path &&
-        (!options.ca_bundle.empty() || curl.default_bundle)) {
-        return CaDefault::directory;
-    }
-    return CaDefault::none;
-}
-
 std::expected<HttpResponse, RequestError>
-credential_request(std::string_view method, const std::string& url, std::string_view body,
+credential_request(const std::string& method, const std::string& url, std::string_view body,
                    const std::vector<Header>& headers, long timeout_seconds,
                    const HttpRequestOptions& options) {
-    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> easy(curl_easy_init(), curl_easy_cleanup);
+    if (body.size() > static_cast<std::size_t>(std::numeric_limits<long>::max())) {
+        return std::unexpected(
+            RequestError{KARU_ERR_CREDENTIALS, "credential request body is too large"});
+    }
+    const Easy easy(curl_easy_init());
     if (!easy)
         return std::unexpected(RequestError{KARU_ERR_NOMEM, "curl_easy_init failed"});
-    std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> list(nullptr, curl_slist_free_all);
+    Slist list;
     for (const auto& [name, value] : headers) {
         if (name.empty() || name.find_first_of(":\r\n") != std::string::npos ||
             value.find_first_of("\r\n") != std::string::npos) {
             return std::unexpected(
                 RequestError{KARU_ERR_CREDENTIALS, "credential header is invalid"});
         }
-        const std::string line = name + ": " + value;
-        curl_slist* appended = curl_slist_append(list.get(), line.c_str());
-        if (appended == nullptr)
+        if (!append_header(list, name, value))
             return std::unexpected(RequestError{KARU_ERR_NOMEM, "cannot build credential headers"});
-        static_cast<void>(list.release());
-        list.reset(appended);
     }
+
     HttpResponse response;
     CollectedBody collected{response.body};
     std::array<char, CURL_ERROR_SIZE> error{};
-    auto configured = set_credential_options(
-        easy.get(), CURLOPT_URL, url.c_str(), CURLOPT_NOSIGNAL, 1L, CURLOPT_CONNECTTIMEOUT,
-        timeout_seconds, CURLOPT_TIMEOUT, timeout_seconds * 2, CURLOPT_WRITEFUNCTION, collect_body,
-        CURLOPT_WRITEDATA, &collected, CURLOPT_ERRORBUFFER, error.data(), CURLOPT_HTTP_VERSION,
-        curl_http_version(options.version));
-    if (!configured)
-        return std::unexpected(configured.error());
-    if (!options.ca_bundle.empty()) {
-        configured = set_credential_option(easy.get(), CURLOPT_CAINFO, options.ca_bundle.c_str());
-        if (!configured)
-            return std::unexpected(configured.error());
-    }
-    if (!options.ca_path.empty()) {
-        configured = set_credential_option(easy.get(), CURLOPT_CAPATH, options.ca_path.c_str());
-        if (!configured)
-            return std::unexpected(configured.error());
-    }
-    switch (ca_default_to_clear(options, running_curl_ca_support())) {
-    case CaDefault::directory:
-        configured = set_credential_option(easy.get(), CURLOPT_CAPATH, static_cast<char*>(nullptr));
-        break;
-    case CaDefault::bundle:
-        configured = set_credential_option(easy.get(), CURLOPT_CAINFO, static_cast<char*>(nullptr));
-        break;
-    case CaDefault::none:
-        break;
-    }
-    if (!configured)
-        return std::unexpected(configured.error());
+    auto configured =
+        set_options(easy.get(), CURLOPT_URL, url.c_str(), CURLOPT_NOSIGNAL, 1L,
+                    CURLOPT_CONNECTTIMEOUT, timeout_seconds, CURLOPT_TIMEOUT, timeout_seconds * 2,
+                    CURLOPT_WRITEFUNCTION, collect_body, CURLOPT_WRITEDATA, &collected,
+                    CURLOPT_ERRORBUFFER, error.data(), CURLOPT_HTTPHEADER, list.get());
+    if (configured)
+        configured = restrict_to_http(easy.get());
+    if (configured)
+        configured = apply_connection_options(easy.get(), options);
     // A proxy cannot reach this machine's own services, and must not see their
     // tokens. An empty name also turns off the proxy variables of libcurl.
     const auto parts = split_url(url);
-    const bool local = parts && is_local_host(authority_host(parts->authority));
-    if (local || !options.proxy.empty()) {
-        configured =
-            set_credential_option(easy.get(), CURLOPT_PROXY, local ? "" : options.proxy.c_str());
-        if (!configured)
-            return std::unexpected(configured.error());
-    }
-    if (!options.proxy_user_password.empty()) {
-        configured = set_credential_option(easy.get(), CURLOPT_PROXYUSERPWD,
-                                           options.proxy_user_password.c_str());
-        if (!configured)
-            return std::unexpected(configured.error());
-    }
-    if (!options.user_agent.empty()) {
-        configured =
-            set_credential_option(easy.get(), CURLOPT_USERAGENT, options.user_agent.c_str());
-        if (!configured)
-            return std::unexpected(configured.error());
-    }
-#if LIBCURL_VERSION_NUM >= 0x075500
-    configured = set_credential_option(easy.get(), CURLOPT_PROTOCOLS_STR, "http,https");
-#else
-    configured =
-        set_credential_option(easy.get(), CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-#endif
-    if (!configured)
-        return std::unexpected(configured.error());
-    if (list) {
-        configured = set_credential_option(easy.get(), CURLOPT_HTTPHEADER, list.get());
-        if (!configured)
-            return std::unexpected(configured.error());
+    if (configured && parts && is_local_host(authority_host(parts->authority)))
+        configured = set_options(easy.get(), CURLOPT_PROXY, "");
+    if (configured)
+        configured = set_method(easy.get(), method, body);
+    if (!configured) {
+        return std::unexpected(RequestError{
+            KARU_ERR_CREDENTIALS, concat("credential endpoint setup: ", configured.error())});
     }
 
-    if (body.size() > static_cast<std::size_t>(std::numeric_limits<long>::max())) {
-        return std::unexpected(
-            RequestError{KARU_ERR_CREDENTIALS, "credential request body is too large"});
-    }
-    std::string stable_method;
-    if (method == "POST") {
-        configured =
-            set_credential_options(easy.get(), CURLOPT_POST, 1L, CURLOPT_POSTFIELDS, body.data(),
-                                   CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
-    } else if (method != "GET") {
-        stable_method.assign(method);
-        configured =
-            set_credential_option(easy.get(), CURLOPT_CUSTOMREQUEST, stable_method.c_str());
-        if (configured && !body.empty()) {
-            configured =
-                set_credential_options(easy.get(), CURLOPT_POSTFIELDS, body.data(),
-                                       CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
-        }
-    }
-    if (!configured)
-        return std::unexpected(configured.error());
-
-    CURLcode code = CURLE_OK;
-    for (int attempt = 0;; ++attempt) {
-        response.body.clear();
-        code = curl_easy_perform(easy.get());
-        curl_easy_getinfo(easy.get(), CURLINFO_RESPONSE_CODE, &response.status);
-        // Metadata and token services throttle bursts of new processes.
-        const bool busy = response.status == 429 || response.status >= 500;
-        if (code != CURLE_OK || !busy || attempt + 1 == kCredentialAttempts)
-            break;
-        std::this_thread::sleep_for(kCredentialRetryDelay * (attempt + 1));
-    }
+    const CURLcode code = perform_with_retries(easy.get(), response);
     if (collected.out_of_memory)
         return std::unexpected(
             RequestError{KARU_ERR_NOMEM, "out of memory reading a credential response"});
     if (code != CURLE_OK) {
         return std::unexpected(
             RequestError{KARU_ERR_CREDENTIALS,
-                         std::string("credential endpoint: ") +
-                             (error[0] == '\0' ? curl_easy_strerror(code) : error.data())});
+                         concat("credential endpoint: ",
+                                error[0] == '\0' ? curl_easy_strerror(code) : error.data())});
     }
     return response;
 }
@@ -574,10 +434,8 @@ oauth_token(std::string_view source, const std::string& url, const std::string& 
         return std::unexpected(
             RequestError{response.error().status, concat(source, ": ", response.error().message)});
     }
-    if (response->status < 200 || response->status >= 300) {
-        return std::unexpected(RequestError{
-            KARU_ERR_CREDENTIALS, concat(source, " returned ", failed_response(*response))});
-    }
+    if (!response->ok())
+        return std::unexpected(refused_by(source, *response));
     auto token = json_string(response->body, "access_token");
     if (!token || token->empty())
         return std::unexpected(

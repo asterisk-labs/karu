@@ -7,6 +7,7 @@
 #include "batch.hpp"
 #include "curl_types.hpp"
 #include "deadline.hpp"
+#include "response_head.hpp"
 
 #include <array>
 #include <cassert>
@@ -19,8 +20,6 @@
 #include <vector>
 
 namespace karu {
-
-inline constexpr std::size_t kErrorBodyCapacity = 4u << 10;
 
 struct Request {
     const Locator* locator = nullptr;
@@ -41,25 +40,31 @@ struct Part {
     OwnedBuffer owned_buffer;
 };
 
-// A transformed body may no longer use the stored object's byte offsets.
-struct EncodingHeaders {
-    std::string content;
-    std::string stored;
-    bool transformation_warning = false;
-};
-
-// The bytes a 206 carries, and the object's size when the server knows it.
-struct ContentRange {
-    std::uint64_t first = 0;
-    std::uint64_t last = 0;
-    std::optional<std::uint64_t> total;
-
-    [[nodiscard]] std::uint64_t length() const noexcept { return last - first + 1; }
-};
-
 struct HttpBuffers {
-    std::array<char, kErrorBodyCapacity> error_body{};
+    ErrorBody error_body;
+    // What libcurl writes about a failed attempt.
     std::array<char, CURL_ERROR_SIZE> error{};
+};
+
+// How far the body of one response has come.
+struct ResponseBody {
+    // accepted is the verdict of accept_body(), once checked is set.
+    bool checked = false;
+    bool accepted = false;
+    // Why accept_body() refused it: another version of the object, an object that
+    // no longer has the size a download started with, or a server that ignored
+    // Range for an offset beyond the fallback limit.
+    bool version_changed = false;
+    bool size_changed = false;
+    bool fallback_rejected = false;
+
+    std::int64_t announced_length = -1;
+    // Bytes still to drop before the first requested one, when Range was ignored.
+    std::uint64_t skip = 0;
+    // Bytes of the body that are dropped or stored, out of announced_length.
+    std::uint64_t needed = 0;
+    // Every requested byte has arrived.
+    bool satisfied = false;
 };
 
 // Request and response state that only HTTP transfers use. Local reads never
@@ -75,34 +80,17 @@ struct HttpExchange {
     ResolvedCredentials credentials;
     bool credentials_ready = false;
 
-    // Keep partial data only when a strong ETag pins it to one version.
-    // resumed counts bytes retained; resume_etag supplies the pin when the
-    // caller gave none. version_changed marks a mismatched response ETag, and
-    // size_changed an object that no longer has the size a download started with.
+    // Reset for every response, see reset_response().
+    ResponseHead head;
+    ResponseBody body;
+    std::unique_ptr<HttpBuffers> buffers;
+
+    // Bytes kept from interrupted attempts. A strong ETag pins them to one
+    // version of the object: resume_etag, when the caller gave no if_match.
     std::uint64_t resumed = 0;
     std::string resume_etag;
-    // As received, weak or strong.
-    std::string response_etag;
-    bool version_changed = false;
-    bool size_changed = false;
 
-    std::uint64_t skip = 0;
-    std::int64_t body_length = -1;
-    std::uint64_t consume = 0;
-    bool satisfied = false;
-    // accepted is the verdict of accept_body(), once body_checked is set.
-    bool body_checked = false;
-    bool accepted = false;
-    long http_status = 0;
-    bool out_of_memory = false;
-    bool redirect_blocked = false;
-    // The last Content-Range header; empty when it was malformed.
-    bool content_range_seen = false;
-    std::optional<ContentRange> content_range;
     std::uint64_t range_fallback_limit = 0;
-    bool range_fallback_rejected = false;
-    EncodingHeaders encoding{};
-    std::string response_region;
     bool region_retried = false;
     bool credentials_retried = false;
     int attempt = 0;
@@ -110,11 +98,6 @@ struct HttpExchange {
     int unreachable_attempts = 0;
     RequestDeadline deadline;
     RequestDeadline::Clock::time_point lookup_started;
-
-    int retry_after = 0;
-    std::size_t error_body_size = 0;
-    std::uint64_t error_body_received = 0;
-    std::unique_ptr<HttpBuffers> http_buffers;
 };
 
 struct Transfer {

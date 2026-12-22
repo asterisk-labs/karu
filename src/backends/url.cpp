@@ -99,8 +99,8 @@ std::string authority_host(std::string_view authority) {
 bool is_local_host(std::string_view host) noexcept {
     // The names and unique local addresses are the ones cloud providers document.
     const bool ipv4 = std::ranges::all_of(host, [](char c) { return ascii_digit(c) || c == '.'; });
-    const bool link_local = host.size() > 4 && host.starts_with("fe") && host[4] == ':' &&
-                            std::string_view("89ab").find(host[2]) != std::string_view::npos;
+    const bool link_local = host.size() > 4 && host.starts_with("fe") && ascii_xdigit(host[3]) &&
+                            host[4] == ':' && std::string_view("89ab").contains(host[2]);
     return host == "localhost" || host == "::1" || host == "metadata.google.internal" ||
            host.starts_with("fd00:ec2:") || link_local ||
            (ipv4 && (host.starts_with("127.") || host.starts_with("169.254.")));

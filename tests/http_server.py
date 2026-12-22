@@ -112,12 +112,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             first, last = int(first_text), min(int(last_text), len(DATA) - 1)
         body = DATA[first : last + 1]
         content_range = f"bytes {first}-{last}/{len(DATA)}"
-        if scenario == "two-ranges":
-            # The second header is invalid: it ends past its own total.
+        if scenario in ("two-ranges", "two-answers"):
+            # The invalid one ends past its own total. The other is valid, but it
+            # contradicts the one that answers the request.
+            valid = [f"bytes 7-7/{len(DATA)}", content_range]
             self.send_response(206)
             self.send_header("Content-Length", "1")
-            self.send_header("Content-Range", content_range)
-            self.send_header("Content-Range", "bytes 0-0/0")
+            for value in valid if scenario == "two-answers" else [content_range, "bytes 0-0/0"]:
+                self.send_header("Content-Range", value)
             self.end_headers()
             self.wfile.write(body[:1])
         elif scenario == "short-200":
@@ -128,10 +130,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"32\r\n" + DATA[:50] + b"\r\n0\r\n\r\n")
         elif scenario == "partial-200":
             self.reply(200, DATA[100:200], Content_Range=f"bytes 100-199/{len(DATA)}")
+        elif scenario == "two-labels":
+            self.send_response(200)
+            self.send_header("Content-Length", "100")
+            for value in (f"bytes 100-199/{len(DATA)}", f"bytes 0-{len(DATA) - 1}/{len(DATA)}"):
+                self.send_header("Content-Range", value)
+            self.end_headers()
+            self.wfile.write(DATA[100:200])
+        elif scenario == "unreadable-200":
+            self.reply(200, DATA[100:200], Content_Range=f"bytes=100-199/{len(DATA)}")
         elif scenario == "whole-200":
             self.reply(200, DATA, Content_Range=f"bytes 0-{len(DATA) - 1}/{len(DATA)}")
         elif scenario == "upper-units":
             self.reply(206, body, Content_Range=content_range.replace("bytes", "BYTES"))
+        elif scenario == "moved":
+            self.reply(302, Location="/odd/upper-units", Content_Range="bytes 7-7/9")
         elif scenario == "empty-200":
             self.reply(200, ETag='"v2"')
         elif scenario in ("weak-v1", "weak-v2"):
@@ -142,7 +155,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 403, b"denied: https://storage.example.test/key?X-Amz-Signature=do-not-log"
             )
         elif scenario.startswith("brief-"):
-            time.sleep(0.4)
+            time.sleep(0.6)
             self.reply(206, body, Content_Range=content_range)
         elif scenario.startswith("regrown"):
             # The object grows by one byte after the first request, or the server
@@ -177,9 +190,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif scenario == "much-later":
             self.reply(503, b"busy", Retry_After="60")
         elif scenario == "gauge":
+            # Hold every answer until three requests are here, and a moment longer
+            # for one too many.
             with Handler.odd_lock:
                 Handler.gauge_active += 1
                 Handler.gauge_max = max(Handler.gauge_max, Handler.gauge_active)
+            give_up = time.monotonic() + 5
+            while Handler.gauge_max < 3 and time.monotonic() < give_up:
+                time.sleep(0.005)
             time.sleep(0.05)
             with Handler.odd_lock:
                 Handler.gauge_active -= 1

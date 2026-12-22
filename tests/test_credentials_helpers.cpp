@@ -813,7 +813,7 @@ void test_local_hosts() {
     }
     for (const char* authority :
          {"", "example.com", "127.0.0.1.example.com", "169.254.169.254.nip.io", "10.0.0.1",
-          "sts.amazonaws.com:443", "[2001:db8::1]", "[fec0::1]", "[::1]x", "[::1"}) {
+          "sts.amazonaws.com:443", "[2001:db8::1]", "[fec0::1]", "[fe8::1]", "[::1]x", "[::1"}) {
         if (backends::is_local_host(backends::authority_host(authority)))
             fail(__LINE__, std::string(authority) + " is not a service of this machine");
     }

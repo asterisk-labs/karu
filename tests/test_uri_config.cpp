@@ -1,4 +1,5 @@
 #include "backends/credentials.hpp"
+#include "curl_options.hpp"
 #include "karu/karu.h"
 #include "test_support.hpp"
 
@@ -240,51 +241,50 @@ void test_config_precedence() {
 
     // Model a Debian build: a default bundle beside a hashed default directory.
     {
-        using backends::CaDefault;
-        const backends::CurlCaSupport debian{.version = 0x080500,
-                                             .tls = "OpenSSL/3.0.13",
-                                             .default_ca_path = true,
-                                             .default_bundle = true,
-                                             .hashed_ca_directory = true};
+        const CurlCaSupport debian{.version = 0x080500,
+                                   .tls = "OpenSSL/3.0.13",
+                                   .default_ca_path = true,
+                                   .default_bundle = true,
+                                   .hashed_ca_directory = true};
         HttpRequestOptions system;
         system.ca_bundle = "/etc/ssl/certs/ca-certificates.crt";
         system.system_ca_bundle = true;
-        EQ(backends::ca_default_to_clear(HttpRequestOptions{}, debian), CaDefault::bundle);
-        EQ(backends::ca_default_to_clear(system, debian), CaDefault::bundle);
+        EQ(ca_default_to_clear(HttpRequestOptions{}, debian), CaDefault::bundle);
+        EQ(ca_default_to_clear(system, debian), CaDefault::bundle);
 
         // A configured bundle is used alone, so libcurl can cache it.
         HttpRequestOptions bundle;
         bundle.ca_bundle = "/opt/certificates.pem";
-        EQ(backends::ca_default_to_clear(bundle, debian), CaDefault::directory);
+        EQ(ca_default_to_clear(bundle, debian), CaDefault::directory);
         HttpRequestOptions directory = bundle;
         directory.ca_path = "/etc/ssl/certs";
-        EQ(backends::ca_default_to_clear(directory, debian), CaDefault::none);
+        EQ(ca_default_to_clear(directory, debian), CaDefault::none);
 
         // Without hashed certificates the bundle is cached instead, if there is one.
-        backends::CurlCaSupport unhashed = debian;
+        CurlCaSupport unhashed = debian;
         unhashed.hashed_ca_directory = false;
-        EQ(backends::ca_default_to_clear(system, unhashed), CaDefault::directory);
-        EQ(backends::ca_default_to_clear(HttpRequestOptions{}, unhashed), CaDefault::directory);
+        EQ(ca_default_to_clear(system, unhashed), CaDefault::directory);
+        EQ(ca_default_to_clear(HttpRequestOptions{}, unhashed), CaDefault::directory);
         unhashed.default_bundle = false;
-        EQ(backends::ca_default_to_clear(HttpRequestOptions{}, unhashed), CaDefault::none);
+        EQ(ca_default_to_clear(HttpRequestOptions{}, unhashed), CaDefault::none);
 
-        backends::CurlCaSupport no_directory = unhashed;
+        CurlCaSupport no_directory = unhashed;
         no_directory.default_ca_path = false;
-        EQ(backends::ca_default_to_clear(bundle, no_directory), CaDefault::none);
+        EQ(ca_default_to_clear(bundle, no_directory), CaDefault::none);
 
         // Only the bundle needs the 7.87 cache; directory lookups do not.
-        backends::CurlCaSupport before_cache = debian;
+        CurlCaSupport before_cache = debian;
         before_cache.version = 0x075600;
-        EQ(backends::ca_default_to_clear(bundle, before_cache), CaDefault::none);
-        EQ(backends::ca_default_to_clear(system, before_cache), CaDefault::bundle);
+        EQ(ca_default_to_clear(bundle, before_cache), CaDefault::none);
+        EQ(ca_default_to_clear(system, before_cache), CaDefault::bundle);
 
         // Leave other TLS backends unchanged.
         for (const char* tls : {"Schannel", "SecureTransport (LibreSSL/3.3.6)", "GnuTLS/3.8.3",
                                 "(OpenSSL/3.0.13) Schannel"}) {
-            backends::CurlCaSupport other = debian;
+            CurlCaSupport other = debian;
             other.tls = tls;
-            EQ(backends::ca_default_to_clear(system, other), CaDefault::none);
-            EQ(backends::ca_default_to_clear(bundle, other), CaDefault::none);
+            EQ(ca_default_to_clear(system, other), CaDefault::none);
+            EQ(ca_default_to_clear(bundle, other), CaDefault::none);
         }
     }
 
@@ -307,6 +307,9 @@ void test_config_precedence() {
     karu::ConfigBuilder invalid_timeout(false);
     OK(invalid_timeout.set("KARU_REQUEST_TIMEOUT", "86401"));
     OK(!invalid_timeout.freeze());
+    OK(invalid_timeout.set("KARU_CONCURRENCY", "0"));
+    const auto two_errors = invalid_timeout.freeze();
+    OK(!two_errors && two_errors.error().starts_with("KARU_CONCURRENCY"));
 
     // Check the default, bounds and client-wide scope of KARU_IO_THREADS.
     EQ(must_freeze(karu::ConfigBuilder(false)).client_options().io_threads, 4);

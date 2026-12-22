@@ -6,7 +6,7 @@ Notable user-visible changes are recorded here.
 
 ### Security
 
-- Malformed or repeated `Content-Range` headers are refused before any byte is stored.
+- Malformed or conflicting `Content-Range` headers are refused before any byte is stored.
 - Credential requests to loopback and link-local services never go through a proxy.
 - `credential_process` no longer inherits the host's open files on Linux.
 
@@ -23,7 +23,7 @@ Notable user-visible changes are recorded here.
 
 ### Fixed
 
-- Downloads never mix two versions of an object, even without an `ETag`.
+- Downloads without an `ETag` stop when the size of the object changes.
 - A `200` shorter than the object it announces is an error.
 - A resumed read restarts when the server stops sending the `ETag`.
 - The request timeout no longer counts time spent in a queue.

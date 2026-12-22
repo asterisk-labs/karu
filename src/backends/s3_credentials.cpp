@@ -35,6 +35,12 @@ std::string default_sts_endpoint(std::string_view region) {
                : concat("https://sts.", region, ".", aws_dns_suffix(region), "/");
 }
 
+// Whether a role's temporary credentials have every field and still last.
+bool usable_session(const ProviderCredentials& credentials) {
+    return !credentials.access_key_id.empty() && !credentials.secret_access_key.empty() &&
+           !credentials.session_token.empty() && credentials.expires_at > std::time(nullptr);
+}
+
 std::expected<ProviderCredentials, RequestError>
 aws_web_identity(const std::string& role, const std::string& token_file, std::string session_name,
                  const std::string& endpoint, const HttpRequestOptions& http) {
@@ -51,11 +57,8 @@ aws_web_identity(const std::string& role, const std::string& token_file, std::st
         "POST", endpoint, form, {{"Content-Type", "application/x-www-form-urlencoded"}}, 5, http);
     if (!response)
         return std::unexpected(response.error());
-    if (response->status < 200 || response->status >= 300) {
-        return std::unexpected(
-            RequestError{KARU_ERR_CREDENTIALS,
-                         "AWS web identity exchange returned " + failed_response(*response)});
-    }
+    if (!response->ok())
+        return std::unexpected(refused_by("AWS web identity exchange", *response));
     ProviderCredentials result;
     result.access_key_id = xml_value(response->body, "AccessKeyId").value_or("");
     result.secret_access_key = xml_value(response->body, "SecretAccessKey").value_or("");
@@ -68,10 +71,60 @@ aws_web_identity(const std::string& role, const std::string& token_file, std::st
         }
         result.expires_at = *parsed;
     }
-    if (result.access_key_id.empty() || result.secret_access_key.empty() ||
-        result.session_token.empty() || result.expires_at <= std::time(nullptr)) {
+    if (!usable_session(result)) {
         return std::unexpected(
             RequestError{KARU_ERR_CREDENTIALS, "AWS web identity response is incomplete"});
+    }
+    return result;
+}
+
+// The URL of the ECS or EKS endpoint, or empty outside of a container.
+std::string container_endpoint(const ConfigSnapshot& config, std::string_view path) {
+    // As in the AWS SDKs, the relative URI and the token file win. An option set
+    // for this client or path still replaces one that the container set.
+    constexpr std::string_view relative_option = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
+    const std::string_view option =
+        config.preferred(path, relative_option, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    std::string url = config.option(path, option);
+    if (!url.empty() && option == relative_option)
+        url.insert(0, "http://169.254.170.2");
+    return url;
+}
+
+std::expected<std::string, RequestError> container_token(const ConfigSnapshot& config,
+                                                         std::string_view path) {
+    constexpr std::string_view file_option = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
+    const std::string_view option =
+        config.preferred(path, file_option, "AWS_CONTAINER_AUTHORIZATION_TOKEN");
+    const std::string value = config.option(path, option);
+    if (value.empty() || option != file_option)
+        return value;
+    return read_text_file(config.expand_user_path(value), "AWS container authorization token")
+        .transform([](const std::string& token) { return trim(token); });
+}
+
+std::expected<ProviderCredentials, RequestError>
+container_credentials(const ConfigSnapshot& config, std::string_view path, const std::string& url) {
+    if (!safe_container_endpoint(url)) {
+        return std::unexpected(RequestError{KARU_ERR_CREDENTIALS,
+                                            "AWS_CONTAINER_CREDENTIALS_FULL_URI must use "
+                                            "HTTPS or a loopback, ECS or EKS host"});
+    }
+    const auto token = container_token(config, path);
+    if (!token)
+        return std::unexpected(token.error());
+    std::vector<Header> headers;
+    if (!token->empty())
+        headers.emplace_back("Authorization", *token);
+    auto response = credential_request("GET", url, {}, headers, 2, config.http_options(path));
+    if (!response)
+        return std::unexpected(response.error());
+    if (!response->ok())
+        return std::unexpected(refused_by("AWS container credentials endpoint", *response));
+    ProviderCredentials result = aws_json_credentials(response->body);
+    if (!usable_session(result)) {
+        return std::unexpected(
+            RequestError{KARU_ERR_CREDENTIALS, "AWS container credentials are incomplete"});
     }
     return result;
 }
@@ -89,20 +142,19 @@ instance_metadata(std::string_view service, long timeout, const HttpRequestOptio
     auto token =
         credential_request("PUT", concat(service, "/latest/api/token"), {},
                            {{"X-aws-ec2-metadata-token-ttl-seconds", "21600"}}, timeout, http);
-    if (!token || token->status < 200 || token->status >= 300)
+    if (!token || !token->ok())
         return std::unexpected(metadata_failure("IMDS token request", token));
     const std::vector<Header> headers{{"X-aws-ec2-metadata-token", trim(token->body)}};
     auto role_name = credential_request("GET", roles, {}, headers, timeout, http);
-    if (!role_name || role_name->status < 200 || role_name->status >= 300)
+    if (!role_name || !role_name->ok())
         return std::unexpected(metadata_failure("IMDS role request", role_name));
     auto response = credential_request("GET", concat(roles, form_encode(trim(role_name->body))), {},
                                        headers, timeout, http);
-    if (!response || response->status < 200 || response->status >= 300)
+    if (!response || !response->ok())
         return std::unexpected(metadata_failure("IMDS credentials request", response));
     ProviderCredentials result = aws_json_credentials(response->body);
-    if (result.access_key_id.empty() || result.secret_access_key.empty() ||
-        result.session_token.empty() || result.expires_at <= std::time(nullptr))
-        return std::unexpected(std::string("IMDS credentials are incomplete"));
+    if (!usable_session(result))
+        return std::unexpected("IMDS credentials are incomplete");
     return result;
 }
 
@@ -163,62 +215,9 @@ load_aws_credentials(const ConfigSnapshot& config, std::string_view path,
     if (!profile_credentials->access_key_id.empty())
         return profile_credentials;
 
-    // As in the AWS SDKs, the relative URI and the token file win. An option set
-    // for this client or path still replaces one that the container set.
-    constexpr std::string_view relative_option = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
-    constexpr std::string_view full_option = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
-    const std::string_view uri_option = config.preferred(path, relative_option, full_option);
-    std::string container_url = config.option(path, uri_option);
-    if (!container_url.empty() && uri_option == relative_option)
-        container_url.insert(0, "http://169.254.170.2");
-    if (!container_url.empty()) {
-        if (!safe_container_endpoint(container_url)) {
-            return std::unexpected(RequestError{KARU_ERR_CREDENTIALS,
-                                                "AWS_CONTAINER_CREDENTIALS_FULL_URI must use "
-                                                "HTTPS or a loopback, ECS or EKS host"});
-        }
-        constexpr std::string_view file_option = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
-        const std::string_view token_option =
-            config.preferred(path, file_option, "AWS_CONTAINER_AUTHORIZATION_TOKEN");
-        std::string authorization = config.option(path, token_option);
-        if (!authorization.empty() && token_option == file_option) {
-            auto loaded = read_text_file(config.expand_user_path(authorization),
-                                         "AWS container authorization token");
-            if (!loaded)
-                return std::unexpected(loaded.error());
-            authorization = trim(*loaded);
-        }
-        std::vector<Header> headers;
-        if (!authorization.empty())
-            headers.emplace_back("Authorization", authorization);
-        auto response =
-            credential_request("GET", container_url, {}, headers, 2, config.http_options(path));
-        if (!response)
-            return std::unexpected(response.error());
-        if (response->status < 200 || response->status >= 300)
-            return std::unexpected(
-                RequestError{KARU_ERR_CREDENTIALS, "AWS container credentials endpoint returned " +
-                                                       failed_response(*response)});
-        ProviderCredentials result = aws_json_credentials(response->body);
-        if (result.access_key_id.empty() || result.secret_access_key.empty() ||
-            result.session_token.empty() || result.expires_at <= std::time(nullptr))
-            return std::unexpected(
-                RequestError{KARU_ERR_CREDENTIALS, "AWS container credentials are incomplete"});
-        return result;
-    }
+    if (const std::string url = container_endpoint(config, path); !url.empty())
+        return container_credentials(config, path, url);
 
-    long metadata_timeout = 1;
-    const std::string metadata_timeout_text =
-        config.option(path, "AWS_METADATA_SERVICE_TIMEOUT", "1");
-    const auto parsed_timeout = std::from_chars(
-        metadata_timeout_text.data(), metadata_timeout_text.data() + metadata_timeout_text.size(),
-        metadata_timeout);
-    if (parsed_timeout.ec != std::errc{} ||
-        parsed_timeout.ptr != metadata_timeout_text.data() + metadata_timeout_text.size() ||
-        metadata_timeout < 1 || metadata_timeout > 60) {
-        return std::unexpected(
-            RequestError{KARU_ERR_CONFIG, "AWS_METADATA_SERVICE_TIMEOUT must be in [1, 60]"});
-    }
     const bool metadata_setting = config.has_option(path, "AWS_EC2_METADATA_DISABLED");
     const bool metadata_disabled =
         option_is_true(config.option(path, "AWS_EC2_METADATA_DISABLED", "NO"));
@@ -226,8 +225,11 @@ load_aws_credentials(const ConfigSnapshot& config, std::string_view path,
         !metadata_disabled && (config.discover_default_credentials() || metadata_setting);
     if (!try_imds)
         return ProviderCredentials{};
-    auto metadata =
-        instance_metadata(metadata_service, metadata_timeout, config.http_options(path));
+    // ConfigBuilder::freeze() has checked the value.
+    const std::string timeout_text = config.option(path, "AWS_METADATA_SERVICE_TIMEOUT", "1");
+    long timeout = 1;
+    std::from_chars(timeout_text.data(), timeout_text.data() + timeout_text.size(), timeout);
+    auto metadata = instance_metadata(metadata_service, timeout, config.http_options(path));
     if (metadata)
         return std::move(*metadata);
     // The chain falls through silently, so this is the one place that says

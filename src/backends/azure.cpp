@@ -58,102 +58,74 @@ std::expected<std::vector<unsigned char>, RequestError> decode_base64(std::strin
     return result;
 }
 
-std::expected<PreparedRequest, RequestError>
-prepare_azure(const ConfigSnapshot& config, const Resolved& object,
-              const ProviderCredentials* credentials, std::string_view range,
-              std::string_view if_match, std::time_t signing_time) {
+// The account's own endpoint. Every part becomes the request host, whichever
+// source supplied it.
+std::expected<std::string, RequestError> account_endpoint(const std::string& account,
+                                                          const AzureConnection& connection,
+                                                          const Resolved& object) {
     const std::string& path = object.canonical_uri;
-    const AzureConnection connection(config, path);
-    const std::string account_name = credentials != nullptr && !credentials->account_name.empty()
-                                         ? credentials->account_name
-                                         : azure_account(config, path, connection);
-
-    std::string endpoint = config.option(path, "AZURE_STORAGE_ENDPOINT");
-    if (endpoint.empty())
-        endpoint = connection.value(object.azure_dfs ? "dfsendpoint" : "blobendpoint");
-    if (endpoint.empty()) {
-        if (account_name.empty()) {
-            return std::unexpected(
-                RequestError{KARU_ERR_CONFIG,
-                             path + ": Azure needs AZURE_STORAGE_ACCOUNT or an explicit endpoint"});
-        }
-        std::string suffix = connection.value("endpointsuffix");
-        if (suffix.empty())
-            suffix = "core.windows.net";
-        // Both become the request host, whichever source supplied them.
-        // DNS is case-insensitive, so a mixed-case account still names the right host.
-        if (account_name.size() < 3 || account_name.size() > 24 ||
-            !std::ranges::all_of(account_name, [](char c) { return ascii_alnum(c); })) {
-            return std::unexpected(
-                RequestError{KARU_ERR_CONFIG, path + ": Azure account names have 3 to 24 letters "
-                                                     "and digits"});
-        }
-        if (!std::ranges::all_of(suffix,
-                                 [](char c) { return ascii_alnum(c) || c == '.' || c == '-'; })) {
-            return std::unexpected(
-                RequestError{KARU_ERR_CONFIG, "Azure EndpointSuffix is not a host name"});
-        }
-        std::string protocol = lower(connection.value("defaultendpointsprotocol"));
-        if (protocol.empty())
-            protocol = "https";
-        if (protocol != "http" && protocol != "https") {
-            return std::unexpected(RequestError{
-                KARU_ERR_CONFIG, "Azure DefaultEndpointsProtocol must be http or https"});
-        }
-        endpoint =
-            protocol + "://" + account_name + (object.azure_dfs ? ".dfs." : ".blob.") + suffix;
-    } else {
-        auto normalized_endpoint = http_endpoint(std::move(endpoint), "AZURE_STORAGE_ENDPOINT");
-        if (!normalized_endpoint)
-            return std::unexpected(normalized_endpoint.error());
-        endpoint = std::move(*normalized_endpoint);
+    if (account.empty()) {
+        return std::unexpected(RequestError{
+            KARU_ERR_CONFIG, path + ": Azure needs AZURE_STORAGE_ACCOUNT or an explicit endpoint"});
     }
-    auto endpoint_parts = split_url(endpoint);
-    if (!endpoint_parts)
-        return std::unexpected(endpoint_parts.error());
-    if (!endpoint_parts->query.empty())
+    // DNS is case-insensitive, so a mixed-case account still names the right host.
+    if (account.size() < 3 || account.size() > 24 ||
+        !std::ranges::all_of(account, [](char c) { return ascii_alnum(c); })) {
+        return std::unexpected(RequestError{
+            KARU_ERR_CONFIG, path + ": Azure account names have 3 to 24 letters and digits"});
+    }
+    std::string suffix = connection.value("endpointsuffix");
+    if (suffix.empty())
+        suffix = "core.windows.net";
+    if (!std::ranges::all_of(suffix,
+                             [](char c) { return ascii_alnum(c) || c == '.' || c == '-'; })) {
+        return std::unexpected(
+            RequestError{KARU_ERR_CONFIG, "Azure EndpointSuffix is not a host name"});
+    }
+    std::string protocol = lower(connection.value("defaultendpointsprotocol"));
+    if (protocol.empty())
+        protocol = "https";
+    if (protocol != "http" && protocol != "https") {
+        return std::unexpected(
+            RequestError{KARU_ERR_CONFIG, "Azure DefaultEndpointsProtocol must be http or https"});
+    }
+    return concat(protocol, "://", account, object.azure_dfs ? ".dfs." : ".blob.", suffix);
+}
+
+std::expected<std::string, RequestError> azure_endpoint(const ConfigSnapshot& config,
+                                                        const std::string& account,
+                                                        const AzureConnection& connection,
+                                                        const Resolved& object) {
+    std::string configured = config.option(object.canonical_uri, "AZURE_STORAGE_ENDPOINT");
+    if (configured.empty())
+        configured = connection.value(object.azure_dfs ? "dfsendpoint" : "blobendpoint");
+    if (configured.empty())
+        return account_endpoint(account, connection, object);
+    auto endpoint = http_endpoint(std::move(configured), "AZURE_STORAGE_ENDPOINT");
+    if (!endpoint)
+        return endpoint;
+    const auto parts = split_url(*endpoint);
+    if (!parts)
+        return std::unexpected(parts.error());
+    if (!parts->query.empty()) {
         return std::unexpected(
             RequestError{KARU_ERR_CONFIG, "AZURE_STORAGE_ENDPOINT cannot contain a query"});
-    std::string url = append_object(endpoint, object.container, object.key);
+    }
+    return endpoint;
+}
 
-    std::vector<Header> headers;
-    if (!if_match.empty())
-        headers.emplace_back("If-Match", if_match);
-    headers.emplace_back("x-ms-version", SERVICE_VERSION);
-    if (credentials == nullptr)
-        return PreparedRequest{std::move(url), std::move(headers)};
-    if (!credentials->sas_token.empty()) {
-        std::string sas = credentials->sas_token;
-        while (!sas.empty() && (sas.front() == '?' || sas.front() == '&'))
-            sas.erase(sas.begin());
-        url += (url.find('?') == std::string::npos ? "?" : "&") + sas;
-        PreparedRequest request{std::move(url), std::move(headers)};
-        request.http.follow_redirects = false;
-        return request;
-    }
-    if (!credentials->bearer_token.empty()) {
-        headers.emplace_back("Authorization", "Bearer " + credentials->bearer_token);
-        PreparedRequest request{std::move(url), std::move(headers)};
-        request.http.follow_redirects = false;
-        return request;
-    }
-    if (account_name.empty() || credentials->secret_access_key.empty()) {
-        return std::unexpected(RequestError{
-            KARU_ERR_CREDENTIALS, path + ": no Azure credentials; configure a SAS, access token or "
-                                         "account key, install a custom provider, or set "
-                                         "AZURE_NO_SIGN_REQUEST=YES"});
-    }
-
-    auto decoded_key = decode_base64(credentials->secret_access_key, "AZURE_STORAGE_ACCESS_KEY");
+// The Authorization header of a Shared Key request that sends `date` and
+// SERVICE_VERSION in its x-ms- headers.
+std::expected<std::string, RequestError> shared_key(const std::string& account,
+                                                    const std::string& key, const std::string& url,
+                                                    std::string_view date, std::string_view range,
+                                                    std::string_view if_match) {
+    const auto decoded_key = decode_base64(key, "AZURE_STORAGE_ACCESS_KEY");
     if (!decoded_key)
         return std::unexpected(decoded_key.error());
-    const std::string date = rfc7231_date(signing_time);
-    const std::string canonical_headers =
-        "x-ms-date:" + date + "\nx-ms-version:" + std::string(SERVICE_VERSION) + "\n";
-    auto url_parts = split_url(url);
-    if (!url_parts)
-        return std::unexpected(url_parts.error());
-    const std::string canonical_resource = "/" + account_name + url_parts->path;
+    const auto parts = split_url(url);
+    if (!parts)
+        return std::unexpected(parts.error());
     const std::array<std::string_view, 11> standard_headers{"", "",       "", "", "",   "",
                                                             "", if_match, "", "", range};
     std::string string_to_sign = "GET\n";
@@ -161,14 +133,59 @@ prepare_azure(const ConfigSnapshot& config, const Resolved& object,
         string_to_sign.append(value);
         string_to_sign.push_back('\n');
     }
-    string_to_sign += canonical_headers + canonical_resource;
-    auto signature = hmac_sha256(*decoded_key, string_to_sign);
+    string_to_sign +=
+        concat("x-ms-date:", date, "\nx-ms-version:", SERVICE_VERSION, "\n/", account, parts->path);
+    const auto signature = hmac_sha256(*decoded_key, string_to_sign);
     if (!signature)
         return std::unexpected(signature.error());
-    headers.emplace_back("x-ms-date", date);
-    headers.emplace_back("Authorization", "SharedKey " + account_name + ":" + base64(*signature));
-    PreparedRequest request{std::move(url), std::move(headers)};
+    return concat("SharedKey ", account, ":", base64(*signature));
+}
+
+std::expected<PreparedRequest, RequestError>
+prepare_azure(const ConfigSnapshot& config, const Resolved& object,
+              const ProviderCredentials* credentials, std::string_view range,
+              std::string_view if_match, std::time_t signing_time) {
+    const std::string& path = object.canonical_uri;
+    const AzureConnection connection(config, path);
+    const std::string account = credentials != nullptr && !credentials->account_name.empty()
+                                    ? credentials->account_name
+                                    : azure_account(config, path, connection);
+    const auto endpoint = azure_endpoint(config, account, connection, object);
+    if (!endpoint)
+        return std::unexpected(endpoint.error());
+
+    PreparedRequest request{append_object(*endpoint, object.container, object.key), {}};
+    if (!if_match.empty())
+        request.headers.emplace_back("If-Match", if_match);
+    request.headers.emplace_back("x-ms-version", SERVICE_VERSION);
+    if (credentials == nullptr)
+        return request;
+
     request.http.follow_redirects = false;
+    if (!credentials->sas_token.empty()) {
+        std::string_view sas = credentials->sas_token;
+        while (sas.starts_with('?') || sas.starts_with('&'))
+            sas.remove_prefix(1);
+        request.url += concat(request.url.contains('?') ? "&" : "?", sas);
+        return request;
+    }
+    if (!credentials->bearer_token.empty()) {
+        request.headers.emplace_back("Authorization", "Bearer " + credentials->bearer_token);
+        return request;
+    }
+    if (account.empty() || credentials->secret_access_key.empty()) {
+        return std::unexpected(RequestError{
+            KARU_ERR_CREDENTIALS, path + ": no Azure credentials; configure a SAS, access token or "
+                                         "account key, install a custom provider, or set "
+                                         "AZURE_NO_SIGN_REQUEST=YES"});
+    }
+    std::string date = rfc7231_date(signing_time);
+    auto authorization =
+        shared_key(account, credentials->secret_access_key, request.url, date, range, if_match);
+    if (!authorization)
+        return std::unexpected(authorization.error());
+    request.headers.emplace_back("x-ms-date", std::move(date));
+    request.headers.emplace_back("Authorization", std::move(*authorization));
     return request;
 }
 

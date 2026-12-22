@@ -23,11 +23,15 @@ using Header = std::pair<std::string, std::string>;
 struct HttpResponse {
     long status = 0;
     std::string body;
+
+    [[nodiscard]] bool ok() const noexcept { return status >= 200 && status < 300; }
 };
 
 // "HTTP 401: invalid_client: <description>" for a credential endpoint that
 // refused the request.
 [[nodiscard]] std::string failed_response(const HttpResponse& response);
+// The same as an error, after "<source> returned ".
+[[nodiscard]] RequestError refused_by(std::string_view source, const HttpResponse& response);
 
 using IniSection = std::unordered_map<std::string, std::string>;
 using IniFile = std::unordered_map<std::string, IniSection>;
@@ -52,24 +56,8 @@ enum class PathSource { named, standard };
 [[nodiscard]] std::optional<std::vector<Header>> json_string_members(std::string_view object);
 [[nodiscard]] std::optional<std::string> xml_value(std::string_view xml, std::string_view name);
 
-// How the running libcurl finds CA certificates.
-struct CurlCaSupport {
-    unsigned version = 0;
-    std::string_view tls;
-    bool default_ca_path = false;
-    bool default_bundle = false;
-    bool hashed_ca_directory = false;
-};
-
-enum class CaDefault { none, directory, bundle };
-
-[[nodiscard]] bool has_hashed_certificates(const char* path);
-[[nodiscard]] const CurlCaSupport& running_curl_ca_support();
-[[nodiscard]] CaDefault ca_default_to_clear(const HttpRequestOptions& options,
-                                            const CurlCaSupport& curl) noexcept;
-
 [[nodiscard]] std::expected<HttpResponse, RequestError>
-credential_request(std::string_view method, const std::string& url, std::string_view body,
+credential_request(const std::string& method, const std::string& url, std::string_view body,
                    const std::vector<Header>& headers, long timeout_seconds = 5,
                    const HttpRequestOptions& options = {});
 [[nodiscard]] std::expected<ProviderCredentials, RequestError>
