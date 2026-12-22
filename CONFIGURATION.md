@@ -160,7 +160,7 @@ Despite its name, `SOURCE_PROXY_URL` is the Source endpoint, not an HTTP proxy.
 Use `KARU_HTTP_PROXY` for a proxy.
 
 Requests are signed as soon as any Source credential option is set or a
-[`KARU_CREDENTIALS_SOURCE`](https://github.com/asterisk-labs/karu/blob/v0.6.3/include/karu/karu.h#L90) callback is installed. `SOURCE_NO_SIGN_REQUEST=YES` overrides that.
+[`KARU_CREDENTIALS_SOURCE`](https://github.com/asterisk-labs/karu/blob/v0.7.0/include/karu/karu.h#L90) callback is installed. `SOURCE_NO_SIGN_REQUEST=YES` overrides that.
 `SOURCE_NO_SIGN_REQUEST=NO` asks for credentials even without other options and
 falls back to the `source-coop` profile.
 
@@ -278,7 +278,7 @@ Without `HF_TOKEN`, Karu looks for a token file the way the
 [Hugging Face tools](https://huggingface.co/docs/huggingface_hub/package_reference/environment_variables)
 do, checking `$HF_TOKEN_PATH`, then `$HF_HOME/token`, then
 `${XDG_CACHE_HOME:-~/.cache}/huggingface/token`. No file means anonymous
-access. A client made with [`karu_config_create_empty()`](https://github.com/asterisk-labs/karu/blob/v0.6.3/include/karu/karu.h#L68) skips the default
+access. A client made with [`karu_config_create_empty()`](https://github.com/asterisk-labs/karu/blob/v0.7.0/include/karu/karu.h#L68) skips the default
 location but still reads `HF_TOKEN_PATH` or `HF_HOME` when they are set.
 
 Karu reads the token file again for every transfer, so logging in or
@@ -300,7 +300,7 @@ Face requests also refuse `Authorization`, `Date`, `If-Match`, and any
 
 Transfers and their redirects only use HTTP and HTTPS.
 
-When no CA option is set, a client made with [`karu_config_create()`](https://github.com/asterisk-labs/karu/blob/v0.6.3/include/karu/karu.h#L65) looks for
+When no CA option is set, a client made with [`karu_config_create()`](https://github.com/asterisk-labs/karu/blob/v0.7.0/include/karu/karu.h#L65) looks for
 the system CA bundle on Linux and macOS at run time, instead of relying on the
 path libcurl was built with. With OpenSSL, if libcurl's default directory
 holds hashed certificates, as on Debian and Ubuntu, Karu uses only that

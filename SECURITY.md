@@ -7,7 +7,7 @@ to `main`; older prototype histories are not maintained.
 
 | Version | Supported |
 |---|---|
-| 0.6.x | Yes |
+| 0.7.x | Yes |
 | earlier | No |
 
 ## Reporting a vulnerability

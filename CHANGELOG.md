@@ -4,6 +4,8 @@ Notable user-visible changes are recorded here.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
 ### Security
 
 - Malformed or conflicting `Content-Range` headers are refused before any byte is stored.
@@ -288,7 +290,8 @@ Notable user-visible changes are recorded here.
 
 First public release.
 
-[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.6.3...HEAD
+[Unreleased]: https://github.com/asterisk-labs/karu/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/asterisk-labs/karu/compare/v0.6.3...v0.7.0
 [0.6.3]: https://github.com/asterisk-labs/karu/compare/v0.6.2...v0.6.3
 [0.6.2]: https://github.com/asterisk-labs/karu/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/asterisk-labs/karu/compare/v0.6.0...v0.6.1

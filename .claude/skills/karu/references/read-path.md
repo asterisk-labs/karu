@@ -4,7 +4,7 @@ Sources: `src/runtime/planner.cpp`, `src/runtime/engine*.cpp`, `src/runtime/tran
 `src/runtime/probe.cpp`, `src/runtime/response_head.cpp`, `src/runtime/http_response.cpp`,
 `src/runtime/batch.cpp`, `src/client.hpp`,
 `benchmarks/coalescing.cpp`, `docs/how-karu-reads.html` (the long-form guide). Timings
-and benchmark rows were measured on karu 0.6.3.
+and benchmark rows come from the 0.6 releases, and 0.7.0 reads at the same speed.
 
 ## Contents
 
