@@ -219,6 +219,13 @@ std::string last_request(std::string_view route) {
     return found;
 }
 
+int count_requests(std::string_view route) {
+    int count = 0;
+    for (const std::string& entry : recorded_requests())
+        count += backends::json_string(entry, "path").value_or("") == route ? 1 : 0;
+    return count;
+}
+
 std::string request_field(std::string_view entry, std::string_view name) {
     if (auto value = backends::json_string(entry, name))
         return std::move(*value);

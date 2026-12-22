@@ -13,7 +13,48 @@
 #include <string>
 #include <string_view>
 
+#ifndef _WIN32
+#include <csignal>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace karu::test {
+
+#ifndef _WIN32
+// A helper must not depend on the signals and descriptors of its host.
+static void test_helper_environment() {
+    const auto output_of = [](const std::string& command) {
+        auto result = os::run_command(command, 1'024, std::chrono::seconds(5));
+        OK(result.has_value());
+        return result ? result->output : "failed: " + result.error().message();
+    };
+
+    // Such a host never sees the exit of its children.
+    struct sigaction ignore{};
+    struct sigaction saved_action{};
+    ignore.sa_handler = SIG_IGN;
+    EQ(::sigaction(SIGCHLD, &ignore, &saved_action), 0);
+    EQS(output_of("printf ready"), "ready");
+    ::sigaction(SIGCHLD, &saved_action, nullptr);
+
+    sigset_t blocked;
+    sigset_t saved_mask;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGTERM);
+    EQ(::pthread_sigmask(SIG_BLOCK, &blocked, &saved_mask), 0);
+    EQS(output_of("kill -TERM $$; printf survived"), "");
+    ::pthread_sigmask(SIG_SETMASK, &saved_mask, nullptr);
+
+    // A socket of the host would stay open for as long as the helper runs.
+    const int inherited = ::fcntl(STDERR_FILENO, F_DUPFD, 50);
+    OK(inherited >= 50);
+    const std::string descriptor = "/dev/fd/" + std::to_string(inherited);
+    EQS(output_of("if [ -e " + descriptor + " ]; then printf open; else printf closed; fi"),
+        "closed");
+    ::close(inherited);
+}
+#endif
 
 void test_s3_request() {
     SECTION("S3 request signing");
@@ -28,6 +69,10 @@ void test_s3_request() {
     if (!request)
         return;
     EQS(request->url, "https://my-bucket.s3.us-west-2.amazonaws.com/a%20b//c");
+    const auto china = request_builder.prepare(object, 10, 20, "cn-north-1");
+    OK(china.has_value());
+    if (china)
+        EQS(china->url, "https://my-bucket.s3.cn-north-1.amazonaws.com.cn/a%20b//c");
     EQS(request->range, "bytes=10-29");
     OK(header(*request, "Authorization").starts_with("AWS4-HMAC-SHA256 "));
     OK(header(*request, "Authorization").find("range;") != std::string::npos);
@@ -318,6 +363,7 @@ void test_s3_request() {
         EQS(backgrounded->output, "ready");
     }
     OK(std::chrono::steady_clock::now() - background_start < std::chrono::seconds(5));
+    test_helper_environment();
 #endif
 }
 

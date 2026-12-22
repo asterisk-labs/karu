@@ -1,5 +1,6 @@
 // End-to-end HTTP checks against tests/http_server.py.
 
+#include "http_support.hpp"
 #include "karu/karu.h"
 
 #include <array>
@@ -13,7 +14,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <random>
 #include <span>
 #include <string>
 #include <string_view>
@@ -21,99 +21,9 @@
 #include <utility>
 #include <vector>
 
+using namespace karu::test;
+
 namespace {
-
-int failures = 0;
-
-unsigned char expected_byte(std::size_t offset) {
-    return static_cast<unsigned char>((offset * 31 + 7) & 0xff);
-}
-
-void check(bool condition, const char* message) {
-    if (condition)
-        return;
-    ++failures;
-    std::fprintf(stderr, "FAIL: %s (%s)\n", message, karu_last_error());
-}
-
-karu_status fetch(karu_client* client, const std::string& uri, std::uint64_t offset,
-                  std::span<unsigned char> destination, const char* if_match = nullptr) {
-    karu_locator* locator = nullptr;
-    const karu_status resolved = karu_resolve(uri.c_str(), &locator);
-    if (resolved != KARU_OK)
-        return resolved;
-    const karu_req request{locator, offset,  destination.size(), destination.data(),
-                           nullptr, if_match};
-    const karu_status status = karu_client_fetch(client, &request, 1);
-    karu_locator_free(locator);
-    return status;
-}
-
-struct CountedRead {
-    karu_status status = KARU_OK;
-    std::string detail;
-    karu_batch_stats stats = KARU_BATCH_STATS_INIT;
-};
-
-// Read one range through a batch, keeping its counters.
-CountedRead fetch_counted(karu_client* client, const std::string& uri, std::uint64_t offset,
-                          std::span<unsigned char> destination) {
-    CountedRead read;
-    karu_locator* locator = nullptr;
-    read.status = karu_resolve(uri.c_str(), &locator);
-    if (read.status != KARU_OK)
-        return read;
-    const karu_req request{locator, offset, destination.size(), destination.data(),
-                           nullptr, nullptr};
-    karu_batch* batch = nullptr;
-    read.status = karu_client_submit(client, &request, 1, &batch);
-    if (read.status == KARU_OK) {
-        karu_done done{};
-        read.status = karu_batch_next(batch, &done, -1);
-        if (read.status == KARU_OK)
-            read.status = done.status;
-        read.detail = karu_last_error();
-        check(karu_batch_get_stats(batch, &read.stats) == KARU_OK, "read counted batch stats");
-        karu_batch_free(batch);
-    }
-    karu_locator_free(locator);
-    return read;
-}
-
-void check_bytes(std::span<const unsigned char> bytes, std::size_t offset, const char* message) {
-    for (std::size_t index = 0; index < bytes.size(); ++index) {
-        if (bytes[index] != expected_byte(offset + index)) {
-            check(false, message);
-            return;
-        }
-    }
-}
-
-int drain_success(karu_batch* batch, const char* message) {
-    int completed = 0;
-    for (;;) {
-        karu_done done{};
-        const karu_status status = karu_batch_next(batch, &done, -1);
-        if (status == KARU_END)
-            return completed;
-        check(status == KARU_OK && done.status == KARU_OK, message);
-        ++completed;
-    }
-}
-
-karu_status read_ends(karu_client* client, const std::string& uri, std::span<unsigned char> head,
-                      std::span<unsigned char> tail, karu_object_info& info) {
-    karu_locator* locator = nullptr;
-    const karu_status resolved = karu_resolve(uri.c_str(), &locator);
-    if (resolved != KARU_OK)
-        return resolved;
-    info = karu_object_info{};
-    info.struct_size = sizeof(info);
-    const karu_status status = karu_client_read_ends(client, locator, head.data(), head.size(),
-                                                     tail.data(), tail.size(), &info);
-    karu_locator_free(locator);
-    return status;
-}
 
 struct RefreshState {
     karu_credentials_kind kind;
@@ -139,42 +49,6 @@ int download_progress(void* data, std::uint64_t completed, std::uint64_t total) 
     progress.completed = completed;
     progress.total = total;
     return progress.cancel ? 0 : 1;
-}
-
-// One directory per run, so concurrent runs and leftover files cannot collide.
-class ScratchDirectory {
-  public:
-    ScratchDirectory() {
-        std::random_device random;
-        do {
-            path_ =
-                std::filesystem::temp_directory_path() / ("karu-http-" + std::to_string(random()));
-        } while (!std::filesystem::create_directory(path_));
-    }
-    ~ScratchDirectory() {
-        std::error_code error;
-        std::filesystem::remove_all(path_, error);
-    }
-    ScratchDirectory(const ScratchDirectory&) = delete;
-    ScratchDirectory& operator=(const ScratchDirectory&) = delete;
-
-    [[nodiscard]] std::filesystem::path operator/(std::string_view name) const {
-        return path_ / name;
-    }
-
-  private:
-    std::filesystem::path path_;
-};
-
-bool has_temporary_for(const std::filesystem::path& destination) {
-    const std::string prefix = destination.filename().string() + ".karu.part.";
-    std::error_code error;
-    for (const auto& entry :
-         std::filesystem::directory_iterator(destination.parent_path(), error)) {
-        if (entry.path().filename().string().starts_with(prefix))
-            return true;
-    }
-    return false;
 }
 
 karu_status refresh_credentials(void* data, karu_credentials_kind kind, const char*,
@@ -359,12 +233,16 @@ int main(int argc, char** argv) {
     check(fetch(client, base + "/redirect-cross-origin", 21, small) == KARU_OK,
           "headerless cross-origin redirect");
     check_bytes(small, 21, "headerless cross-origin redirect contents");
-    check(fetch(client, base + "/redirect-ftp", 0, small) == KARU_ERR_NETWORK,
+    // Nothing listens on the target either, so the status alone proves little.
+    const auto refused_protocol = [] {
+        return std::string_view(karu_last_error()).find("rotocol") != std::string_view::npos;
+    };
+    check(fetch(client, base + "/redirect-ftp", 0, small) == KARU_ERR_NETWORK && refused_protocol(),
           "non-HTTP redirect rejected");
     karu_locator* redirected = nullptr;
     check(karu_resolve((base + "/redirect-ftp").c_str(), &redirected) == KARU_OK,
           "resolve non-HTTP redirect");
-    check(karu_client_size(client, redirected, &size) == KARU_ERR_NETWORK,
+    check(karu_client_size(client, redirected, &size) == KARU_ERR_NETWORK && refused_protocol(),
           "non-HTTP size redirect rejected");
     karu_locator_free(redirected);
 
@@ -871,7 +749,7 @@ int main(int argc, char** argv) {
         karu_config_free(stats_config);
         karu_locator* throttled = nullptr;
         karu_locator* cut = nullptr;
-        check(karu_resolve((base + "/scatter-retry").c_str(), &throttled) == KARU_OK &&
+        check(karu_resolve((base + "/scatter-retry/stats").c_str(), &throttled) == KARU_OK &&
                   karu_resolve((base + "/resume/stats").c_str(), &cut) == KARU_OK,
               "resolve stats objects");
         std::array<unsigned char, 40> first_stats{};
@@ -1471,7 +1349,7 @@ int main(int argc, char** argv) {
     karu_locator_free(ignored_scatter);
 
     karu_locator* retry_scatter = nullptr;
-    check(karu_resolve((base + "/scatter-retry").c_str(), &retry_scatter) == KARU_OK,
+    check(karu_resolve((base + "/scatter-retry/merged").c_str(), &retry_scatter) == KARU_OK,
           "resolve scatter retry fixture");
     std::array<unsigned char, 20> retry_first{};
     std::array<unsigned char, 20> retry_second{};
@@ -1484,6 +1362,10 @@ int main(int argc, char** argv) {
                                   &batch) == KARU_OK,
           "submit scattered retry");
     check(drain_success(batch, "scattered retry completion") == 2, "both retry parts complete");
+    karu_batch_stats retry_stats = KARU_BATCH_STATS_INIT;
+    check(karu_batch_get_stats(batch, &retry_stats) == KARU_OK && retry_stats.transfers == 1 &&
+              retry_stats.retries == 1,
+          "the scattered retry was one merged transfer");
     check_bytes(retry_first, 300, "first retry part");
     check_bytes(retry_second, 360, "second retry part");
     karu_batch_free(batch);
@@ -1558,5 +1440,8 @@ int main(int argc, char** argv) {
     karu_client_free(window_client);
     karu_locator_free(object);
     karu_client_free(client);
+
+    test_http_responses(base);
+    test_http_credentials(base);
     return failures == 0 ? 0 : 1;
 }

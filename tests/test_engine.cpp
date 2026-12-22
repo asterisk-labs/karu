@@ -368,10 +368,8 @@ karu_status blocking_credentials(void* user_data, karu_credentials_kind, const c
 #endif
 
 void test_batch_across_fork() {
+#ifndef _WIN32
     SECTION("batches across fork");
-#ifdef _WIN32
-    OK(true);
-#else
     const auto data = make_fixture(64u << 10);
     BlockingCredentials credentials;
     karu_config* config = nullptr;
@@ -468,7 +466,7 @@ void test_engine_shutdown() {
     for (int iteration = 0; iteration < 64; ++iteration) {
         karu::Engine engine(config);
     }
-    OK(true);
+    // Stopping an idle engine must neither hang nor race; the sanitizers judge it.
 }
 
 void test_planner_scope() {
@@ -642,6 +640,22 @@ void test_transport_statuses() {
     std::memcpy(transfer.exchange->http_buffers->error_body.data(), expired.data(), expired.size());
     transfer.exchange->error_body_size = expired.size();
     OK(karu::transport::detail::credentials_expired(transfer));
+    using karu::Backend;
+    const auto refreshes = [](Backend backend, long status, std::string_view code) {
+        return karu::transport::detail::credentials_expired(
+            backend, status, "<Error><Code>" + std::string(code) + "</Code></Error>");
+    };
+    OK(refreshes(Backend::S3, 400, "ExpiredToken"));
+    OK(refreshes(Backend::S3, 400, "InvalidToken"));
+    OK(refreshes(Backend::S3, 403, "RequestExpired"));
+    OK(!refreshes(Backend::S3, 400, "AuthorizationHeaderMalformed"));
+    OK(!refreshes(Backend::S3, 403, "AccessDenied"));
+    OK(!refreshes(Backend::S3, 404, "ExpiredToken"));
+    OK(refreshes(Backend::Source, 400, "ExpiredToken"));
+    OK(refreshes(Backend::Azure, 401, "InvalidAuthenticationInfo"));
+    OK(refreshes(Backend::Azure, 403, "AuthenticationFailed"));
+    OK(!refreshes(Backend::Azure, 403, "AuthorizationPermissionMismatch"));
+    OK(!refreshes(Backend::Gcs, 403, "AccessDenied"));
     EQS(karu::transport::detail::s3_region("<Error><Region>eu-west-1</Region></Error>"),
         "eu-west-1");
     EQ(karu::transport::detail::retry_after_seconds("17", 0), 17);
@@ -726,6 +740,21 @@ void test_cpp_facade() {
     OK(object.has_value());
     if (!client || !object)
         return;
+    // The C API would stop at the NUL and use the text before it.
+    const std::string cut = std::string("data\0secret", 11);
+    const auto refused = [](const auto& result) {
+        return !result && result.error().status == KARU_ERR_INVALID &&
+               result.error().message == "text contains a NUL character";
+    };
+    OK(refused(config->set("AWS_REGION", cut)));
+    OK(refused(config->set_path("/vsis3/" + cut, "AWS_REGION", "eu-west-1")));
+    OK(refused(karu::Object::parse(fixture_path + cut)));
+    OK(refused(client->download(*object, cut)));
+    std::array<std::byte, 1> one{};
+    OK(refused(client->read_into(*object, 0, one, cut)));
+    const karu::Read pinned{
+        .object = &*object, .offset = 0, .destination = one, .tag = nullptr, .if_match = cut};
+    OK(refused(client->submit(std::span(&pinned, 1))));
     auto matches = client->matches(*config);
     OK(matches.has_value() && *matches);
     OK(config->set("KARU_CONCURRENCY", "4"));

@@ -135,6 +135,19 @@ void builder_rejections() {
     OK(builder.set_path("/vsis3/b", "AWS_REGION", nullptr).has_value());
     EQS(must_freeze(builder).option("/vsis3/b/k", "AWS_REGION", "fallback"), "fallback");
 
+    // Configurations with the same options are equal however they were built.
+    ConfigBuilder first(false);
+    ConfigBuilder second(false);
+    OK(first.set_path("/vsis3/a", "AWS_REGION", "eu-west-1").has_value());
+    OK(first.set_path("/vsis3/b", "AWS_REGION", "eu-west-2").has_value());
+    OK(second.set_path("/vsis3/b", "AWS_REGION", "eu-west-2").has_value());
+    OK(second.set_path("/vsis3/a", "AWS_REGION", "eu-west-1").has_value());
+    OK(second.set_path("/vsis3/c", "AWS_REGION", "eu-west-3").has_value());
+    OK(must_freeze(first) != must_freeze(second));
+    OK(second.set_path("/vsis3/c", "AWS_REGION", nullptr).has_value());
+    OK(second.set_path("/vsis3/d", "AWS_REGION", nullptr).has_value());
+    OK(must_freeze(first) == must_freeze(second));
+
     // Rejected values are reported when the snapshot is frozen, not when set.
     ConfigBuilder invalid(false);
     OK(invalid.set("AWS_NO_SIGN_REQUEST", "perhaps").has_value());
@@ -162,6 +175,15 @@ void builder_rejections() {
     ConfigBuilder gap(false);
     OK(gap.set("KARU_COALESCE_GAP", "not-a-number").has_value());
     OK(!gap.freeze().has_value());
+
+    // An invalid environment value only matters while nothing overrides it.
+    {
+        const ScopedEnvironment payer("AWS_REQUEST_PAYER", "someone-else");
+        ConfigBuilder inherited(true);
+        OK(!inherited.freeze().has_value());
+        OK(inherited.set("AWS_REQUEST_PAYER", "requester").has_value());
+        OK(inherited.freeze().has_value());
+    }
 
     // Aliases fold onto one canonical name.
     EQS(canonical_option_name("aws_endpoint_url"), "AWS_S3_ENDPOINT");
@@ -317,6 +339,7 @@ void redaction() {
     // Credentials ride in query strings and userinfo; neither may reach a log.
     EQS(redact_url("https://host/object?X-Amz-Signature=secret"), "https://host/object?<redacted>");
     EQS(redact_url("https://user:pass@host/object"), "https://<redacted>@host/object");
+    EQS(redact_url("https://user:p@ss@host/object"), "https://<redacted>@host/object");
     EQS(redact_url("https://host/object#token"), "https://host/object#<redacted>");
     EQS(redact_url("https://host/object"), "https://host/object");
     EQS(redact_url("/local/path"), "/local/path");

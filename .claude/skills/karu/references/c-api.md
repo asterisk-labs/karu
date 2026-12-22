@@ -95,7 +95,7 @@ vcpkg toolchain file.
 | -7 | `KARU_ERR_HTTP` | `http error` | other HTTP statuses, bad `Content-Range`, ignored `Range` over the limit, blocked or unfollowed redirects |
 | -8 | `KARU_ERR_RANGE` | `range past end of object` | HTTP 416, an object ending inside the request, a read leaving its window |
 | -9 | `KARU_ERR_AUTH` | `not authorized` | HTTP 401 and 403 |
-| -10 | `KARU_ERR_CANCELLED` | `cancelled` | reserved in this release; cancelled work is discarded |
+| -10 | `KARU_ERR_CANCELLED` | `cancelled` | `karu_client_download` when the progress callback returns 0; cancelled batches report nothing |
 | -11 | `KARU_ERR_CONFIG` | `invalid configuration` | unknown options, invalid values, bad endpoints |
 | -12 | `KARU_ERR_CREDENTIALS` | `credentials unavailable` | missing or failed credentials, callback failures |
 | -13 | `KARU_ERR_NOT_FOUND` | `object not found` | HTTP 404 |
@@ -374,7 +374,7 @@ typedef karu_status (*karu_credentials_provider)(void* user_data, karu_credentia
 | `KARU_CREDENTIALS_AWS` | `access_key_id`, `secret_access_key`, optional `session_token` |
 | `KARU_CREDENTIALS_SOURCE` | the same fields, in a separate cache namespace |
 | `KARU_CREDENTIALS_GCS` | `bearer_token`, or `access_key_id` plus `secret_access_key` as HMAC keys |
-| `KARU_CREDENTIALS_AZURE` | `sas_token`, `bearer_token`, or `account_name` plus base64 `secret_access_key`; empty fields fall back to the options |
+| `KARU_CREDENTIALS_AZURE` | `sas_token`, `bearer_token`, or `account_name` plus base64 `secret_access_key`; only an empty `account_name` falls back to the options |
 
 - The callback replaces native discovery for its kind. An explicit
   `*_NO_SIGN_REQUEST=YES` still wins and skips it.
@@ -382,7 +382,7 @@ typedef karu_status (*karu_credentials_provider)(void* user_data, karu_credentia
   different paths. During `karu_client_size` it runs synchronously on the calling thread.
   It and `user_data` must therefore be thread safe. It must not call into the same client,
   and it must bound its own I/O because Karu cannot interrupt it.
-- Karu copies every string before the callback returns. `release(user_data)` runs once
+- Karu copies the strings right after the callback returns, so they must outlive it. `release(user_data)` runs once
   nothing holds the callback any more: no builder, client or live batch.
 - Return `KARU_OK`, or a failure: negative statuses pass through, anything else becomes
   `KARU_ERR_CREDENTIALS` (`<path>: custom credential provider returned <status>`).

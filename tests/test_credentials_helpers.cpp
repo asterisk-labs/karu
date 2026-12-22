@@ -2,6 +2,7 @@
 // the provider-independent half of src/backends/aws_profile.cpp.
 #include "backends/aws_profile.hpp"
 #include "backends/credentials.hpp"
+#include "backends/url.hpp"
 #include "credential_support.hpp"
 #include "karu/karu.h"
 #include "test_support.hpp"
@@ -96,8 +97,7 @@ std::int64_t now_seconds() {
     return static_cast<std::int64_t>(std::time(nullptr));
 }
 
-// libcurl honours http_proxy and all_proxy by default, so a machine with a proxy
-// configured would route loopback traffic off-box.
+// Keep the developer's proxy out of the requests that are not local.
 struct DirectTransport {
     ScopedEnvironment lower_http{"http_proxy", nullptr};
     ScopedEnvironment upper_http{"HTTP_PROXY", nullptr};
@@ -286,8 +286,10 @@ void test_json_scanner() {
 void test_time_and_range_helpers() {
     SECTION("credential time formatting");
     EQ(backends::iso8601_epoch("2035-01-02T03:04:05Z").value_or(-1), 2'051'319'845);
-    // substr(0, 19) discards both the fractional seconds and the zone.
     EQ(backends::iso8601_epoch("2035-01-02T03:04:05.123456Z").value_or(-1), 2'051'319'845);
+    // An offset is part of the time: these are the same instant.
+    EQ(backends::iso8601_epoch("2035-01-02T05:04:05+02:00").value_or(-1), 2'051'319'845);
+    EQ(backends::iso8601_epoch("2035-01-01T21:34:05.5-05:30").value_or(-1), 2'051'319'845);
     // The Unix epoch is a time like any other, not the failure.
     EQ(backends::iso8601_epoch("1970-01-01T00:00:00Z").value_or(-1), 0);
 
@@ -297,8 +299,14 @@ void test_time_and_range_helpers() {
     OK(!backends::iso8601_epoch("2035-01-02 03:04:05"));
     OK(!backends::iso8601_epoch("2035-01-02X03:04:05"));
     OK(!backends::iso8601_epoch("garbage-but-exactly-19c"));
-    // "2035-01-02" is not asserted: whether std::get_time sets failbit at end of
-    // input is unspecified, and libc++ returns midnight.
+    OK(!backends::iso8601_epoch("2035-01-02"));
+    // Without a zone the instant is unknown.
+    OK(!backends::iso8601_epoch("2035-01-02T03:04:05"));
+    OK(!backends::iso8601_epoch("2035-01-02T03:04:05.Z"));
+    OK(!backends::iso8601_epoch("2035-01-02T03:04:05Zz"));
+    OK(!backends::iso8601_epoch("2035-01-02T03:04:05+2"));
+    OK(!backends::iso8601_epoch("2035-02-30T03:04:05Z"));
+    OK(!backends::iso8601_epoch("2035-01-02T24:00:00Z"));
 
     EQS(backends::rfc7231_date(1'440'938'160), "Sun, 30 Aug 2015 12:36:00 GMT");
     EQS(backends::rfc7231_date(1'796'040'000), "Mon, 30 Nov 2026 12:00:00 GMT");
@@ -401,6 +409,19 @@ void test_ini_reader() {
             EQS(real->second.at("kept"), "3");
     }
 
+    // A comment may follow a section name, and the keys of a section that is not
+    // closed belong to nobody.
+    const std::string commented = tree.write("commented.ini", "[prod]\nkey = prod\n"
+                                                              "[dev]  # temporary\nkey = dev\n"
+                                                              "[broken\nkey = broken\n");
+    auto separate = backends::read_ini(commented, "AWS config");
+    OK(separate.has_value());
+    if (separate) {
+        EQ(separate->size(), 2u);
+        EQS((*separate)["prod"]["key"], "prod");
+        EQS((*separate)["dev"]["key"], "dev");
+    }
+
     const std::string empty = tree.write("empty.ini", "");
     auto nothing = backends::read_ini(empty, "AWS config");
     OK(nothing.has_value());
@@ -490,17 +511,17 @@ void test_callback_credentials() {
     auto denied = backends::copy_callback_credentials(wrap(auth_failure_provider),
                                                       KARU_CREDENTIALS_GCS, "/vsigs/b/o");
     expect_error(__LINE__, denied, KARU_ERR_AUTH,
-                 "/vsigs/b/o: custom credential provider returned not authorized");
+                 "custom credential provider returned not authorized");
 
     // A positive status is not an error code, so it is coerced.
     auto timed_out = backends::copy_callback_credentials(wrap(timeout_provider),
                                                          KARU_CREDENTIALS_AZURE, "/vsiaz/c/b");
     expect_error(__LINE__, timed_out, KARU_ERR_CREDENTIALS,
-                 "/vsiaz/c/b: custom credential provider returned timed out");
+                 "custom credential provider returned timed out");
     auto drained = backends::copy_callback_credentials(wrap(drained_provider),
                                                        KARU_CREDENTIALS_AZURE, "/vsiaz/c/b");
     expect_error(__LINE__, drained, KARU_ERR_CREDENTIALS,
-                 "/vsiaz/c/b: custom credential provider returned batch drained");
+                 "custom credential provider returned batch drained");
 }
 
 // add_configured_headers
@@ -767,6 +788,52 @@ void test_credential_request_proxy() {
         expect_text(__LINE__, backends::json_string(proxied_fetch->body, "access_token"),
                     "oauth-access-token");
     }
+
+    // The service of this machine gets the request itself, whatever proxy is
+    // configured or in the environment. Nothing listens on port 9.
+    options.proxy = "http://127.0.0.1:9";
+    const ScopedEnvironment environment{"http_proxy", "http://127.0.0.1:9"};
+    auto direct_fetch =
+        backends::credential_request("GET", fixture_url("/oauth/ok"), "", {}, 5, options);
+    OK(direct_fetch.has_value() && direct_fetch->status == 200);
+    options.proxy.clear();
+    direct_fetch =
+        backends::credential_request("GET", fixture_url("/oauth/ok"), "", {}, 5, options);
+    OK(direct_fetch.has_value() && direct_fetch->status == 200);
+}
+
+void test_local_hosts() {
+    SECTION("credential services of this machine");
+    for (const char* authority :
+         {"localhost", "LocalHost:80", "127.0.0.1:8080", "127.1.2.3", "169.254.169.254",
+          "169.254.170.2:80", "[::1]", "[::1]:80", "[fe80::1]", "[febf::1]", "[fd00:ec2::254]",
+          "metadata.google.internal"}) {
+        if (!backends::is_local_host(backends::authority_host(authority)))
+            fail(__LINE__, std::string(authority) + " is a service of this machine");
+    }
+    for (const char* authority :
+         {"", "example.com", "127.0.0.1.example.com", "169.254.169.254.nip.io", "10.0.0.1",
+          "sts.amazonaws.com:443", "[2001:db8::1]", "[fec0::1]", "[::1]x", "[::1"}) {
+        if (backends::is_local_host(backends::authority_host(authority)))
+            fail(__LINE__, std::string(authority) + " is not a service of this machine");
+    }
+}
+
+void test_credential_request_retry() {
+    SECTION("credential request retry");
+    // A busy token service is asked again, a refusal is final.
+    reset_fixture_requests(__LINE__);
+    auto recovered = backends::credential_request("GET", fixture_url("/busy/once"), "", {}, 5, {});
+    OK(recovered.has_value() && recovered->status == 200);
+    if (recovered)
+        EQS(recovered->body, "ready");
+    EQ(count_requests("/busy/once"), 2);
+    auto busy = backends::credential_request("GET", fixture_url("/status/503"), "", {}, 5, {});
+    OK(busy.has_value() && busy->status == 503);
+    EQ(count_requests("/status/503"), 3);
+    auto refused = backends::credential_request("GET", fixture_url("/status/403"), "", {}, 5, {});
+    OK(refused.has_value() && refused->status == 403);
+    EQ(count_requests("/status/403"), 1);
 }
 
 // oauth_token
@@ -936,17 +1003,18 @@ void test_aws_profile_reader() {
         must_read_profile(__LINE__, must_freeze(prefixed_builder), "dev");
     OK(!not_found.found);
 
-    // Both files, merged: the credentials file wins key by key, and config-only
-    // keys survive rather than being erased.
+    // Both files, merged: the credentials file wins, and config-only settings survive.
     const std::string merge_config =
         tree.write("merge-config", "[profile dev]\n"
                                    "region = eu-west-1\n"
                                    "aws_access_key_id = FROM_CONFIG\n"
+                                   "aws_secret_access_key = from-config\n"
+                                   "aws_session_token = from-config\n"
                                    "credential_process = from-config\n");
     const std::string merge_credentials =
         tree.write("merge-credentials", "[dev]\n"
                                         "aws_access_key_id = FROM_CREDENTIALS\n"
-                                        "aws_session_token = TOK\n");
+                                        "aws_secret_access_key = from-credentials\n");
     ConfigBuilder merged(false);
     OK(merged.set("AWS_CONFIG_FILE", merge_config.c_str()));
     OK(merged.set("AWS_SHARED_CREDENTIALS_FILE", merge_credentials.c_str()));
@@ -954,7 +1022,10 @@ void test_aws_profile_reader() {
     OK(combined.found);
     EQ(combined.values.size(), 4u);
     EQS(combined.value("aws_access_key_id"), "FROM_CREDENTIALS");
-    EQS(combined.value("aws_session_token"), "TOK");
+    EQS(combined.value("aws_secret_access_key"), "from-credentials");
+    // The token of the other keys would make every signature invalid.
+    EQS(combined.value("aws_session_token"), "");
+    OK(combined.shared_keys);
     EQS(combined.value("region"), "eu-west-1");
     EQS(combined.value("credential_process"), "from-config");
 }
@@ -1288,6 +1359,8 @@ void test_credential_helpers() {
     test_credential_request_offline();
     test_credential_request_transport();
     test_credential_request_proxy();
+    test_local_hosts();
+    test_credential_request_retry();
     test_oauth_token();
     test_aws_profile_reader();
     test_aws_profile_path_scope();

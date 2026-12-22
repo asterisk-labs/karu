@@ -34,8 +34,14 @@ using IniFile = std::unordered_map<std::string, IniSection>;
 
 [[nodiscard]] std::expected<std::string, RequestError> read_text_file(const std::string& path,
                                                                       std::string_view purpose);
+enum class PathSource { named, standard };
+
+// Whether the file exists. At a standard location, as opposed to one that the user
+// named, a file that this user may not read counts as absent: HOME can belong to
+// another user, as in many containers.
 [[nodiscard]] std::expected<bool, RequestError> path_exists(const std::string& path,
-                                                            std::string_view purpose);
+                                                            std::string_view purpose,
+                                                            PathSource source = PathSource::named);
 [[nodiscard]] std::optional<std::string> json_string(std::string_view json, std::string_view name);
 [[nodiscard]] std::optional<std::int64_t> json_integer(std::string_view json,
                                                        std::string_view name);

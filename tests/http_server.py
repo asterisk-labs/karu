@@ -32,7 +32,7 @@ class RedirectTargetHandler(http.server.BaseHTTPRequestHandler):
     leaked_header = threading.Event()
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-        if self.headers.get("X-Karu-Secret") is not None:
+        if self.headers.get("X-Karu-Secret") or self.headers.get("Authorization"):
             RedirectTargetHandler.leaked_header.set()
         range_header = self.headers.get("Range", "")
         if not range_header.startswith("bytes=") or "-" not in range_header:
@@ -56,7 +56,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
     retries = 0
-    scatter_retries = 0
     large_error_retries = 0
     large_error_connection = None
     large_size_retries = 0
@@ -79,6 +78,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     cancel_started = threading.Event()
     cancel_range_ok = False
     redirect_target_port = 0
+    odd_lock = threading.Lock()
+    odd_seen: set[str] = set()
+    gauge_active = 0
+    gauge_max = 0
     resume_requests: dict[str, list[tuple[int, str | None]]] = {}
     ends_requests: dict[str, list[tuple[str, str]]] = {}
 
@@ -92,6 +95,111 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def first_time(self, scenario: str) -> bool:
+        with Handler.odd_lock:
+            seen = scenario in Handler.odd_seen
+            Handler.odd_seen.add(scenario)
+        return not seen
+
+    def odd(self, scenario: str) -> None:
+        """Answers for test_http_responses.cpp, most of them wrong on purpose."""
+        range_header = self.headers.get("Range", "")
+        if range_header.startswith("bytes=-"):
+            first, last = max(0, len(DATA) - int(range_header[7:])), len(DATA) - 1
+        else:
+            first_text, last_text = range_header[6:].split("-", 1)
+            first, last = int(first_text), min(int(last_text), len(DATA) - 1)
+        body = DATA[first : last + 1]
+        content_range = f"bytes {first}-{last}/{len(DATA)}"
+        if scenario == "two-ranges":
+            # The second header is invalid: it ends past its own total.
+            self.send_response(206)
+            self.send_header("Content-Length", "1")
+            self.send_header("Content-Range", content_range)
+            self.send_header("Content-Range", "bytes 0-0/0")
+            self.end_headers()
+            self.wfile.write(body[:1])
+        elif scenario == "short-200":
+            self.send_response(200)
+            self.send_header("Content-Range", f"bytes 0-{len(DATA) - 1}/{len(DATA)}")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            self.wfile.write(b"32\r\n" + DATA[:50] + b"\r\n0\r\n\r\n")
+        elif scenario == "partial-200":
+            self.reply(200, DATA[100:200], Content_Range=f"bytes 100-199/{len(DATA)}")
+        elif scenario == "whole-200":
+            self.reply(200, DATA, Content_Range=f"bytes 0-{len(DATA) - 1}/{len(DATA)}")
+        elif scenario == "upper-units":
+            self.reply(206, body, Content_Range=content_range.replace("bytes", "BYTES"))
+        elif scenario == "empty-200":
+            self.reply(200, ETag='"v2"')
+        elif scenario in ("weak-v1", "weak-v2"):
+            tag = scenario.removeprefix("weak-")
+            self.reply(206, body, Content_Range=content_range, ETag=f'W/"{tag}"')
+        elif scenario == "echo-url":
+            self.reply(
+                403, b"denied: https://storage.example.test/key?X-Amz-Signature=do-not-log"
+            )
+        elif scenario.startswith("brief-"):
+            time.sleep(0.4)
+            self.reply(206, body, Content_Range=content_range)
+        elif scenario.startswith("regrown"):
+            # The object grows by one byte after the first request, or the server
+            # stops stating its size.
+            grown = not self.first_time(scenario)
+            data = DATA + b"\0" if grown else DATA
+            total = "*" if grown and scenario == "regrown-unknown" else len(data)
+            if scenario == "regrown-whole" and grown:
+                self.reply(200, data)
+            else:
+                self.reply(206, body, Content_Range=f"bytes {first}-{last}/{total}")
+        elif scenario == "torn":
+            # The weak ETag keeps the bytes of the interrupted answer from being
+            # resumed, and they differ from the ones that replace them.
+            torn = self.first_time(scenario)
+            self.send_response(206)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Range", content_range)
+            self.send_header("ETag", 'W/"v1"')
+            self.end_headers()
+            if torn:
+                # Two chunks, so the second one starts after the first part.
+                body = REPLACED[first : last + 1]
+                self.wfile.write(body[:30])
+                self.wfile.flush()
+                time.sleep(0.1)
+                self.wfile.write(body[30:50])
+            else:
+                self.wfile.write(body)
+            self.wfile.flush()
+            self.close_connection = torn
+        elif scenario == "much-later":
+            self.reply(503, b"busy", Retry_After="60")
+        elif scenario == "gauge":
+            with Handler.odd_lock:
+                Handler.gauge_active += 1
+                Handler.gauge_max = max(Handler.gauge_max, Handler.gauge_active)
+            time.sleep(0.05)
+            with Handler.odd_lock:
+                Handler.gauge_active -= 1
+            self.reply(206, body, Content_Range=content_range)
+        elif scenario == "gauge-verdict":
+            self.reply(206, bytes([Handler.gauge_max]), Content_Range="bytes 0-0/1")
+        elif scenario == "owner":
+            # Each bucket accepts only the key named after it.
+            bucket = self.path.split("/")[1]
+            if f" Credential={bucket}-key/" in self.headers.get("Authorization", ""):
+                self.reply(206, body, Content_Range=content_range)
+            else:
+                self.reply(403, b"signed with the key of another bucket")
+        elif scenario == "to-a-cdn":
+            if self.headers.get("Authorization") != "Bearer hub-token":
+                self.reply(401, b"missing bearer token")
+                return
+            self.reply(302, Location=f"http://127.0.0.1:{Handler.redirect_target_port}/object")
+        else:
+            self.reply(404, b"unknown scenario")
 
     def resume(self, scenario: str) -> None:
         """Interrupt the first response; resume_verdict checks the retry requests."""
@@ -131,6 +239,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if scenario == "changed" and len(seen) == 2:
             self.reply(412, b"replaced", ETag='"v2"')
             return
+        if scenario == "untagged" and len(seen) == 2:
+            body = REPLACED[first : last + 1]
+            self.send_response(206)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Range", f"bytes {first}-{last}/{len(DATA)}")
+            self.end_headers()
+            self.wfile.write(body[: len(body) // 2])
+            self.wfile.flush()
+            self.close_connection = True
+            return
         body = DATA[first : last + 1]
         self.reply(
             206,
@@ -154,6 +272,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "wildcard": 300,
             "list": 300,
             "invalid": 300,
+            "untagged": 300,
         }
         cut = first + requested[scenario] // 2
         if scenario in ("strong", "scatter", "ignored"):
@@ -165,7 +284,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if scenario in ("wildcard", "list"):
             pin = "*" if scenario == "wildcard" else '"v1", "v2"'
             return len(seen) == 2 and first_pin == pin and (second, second_pin) == (first, pin)
-        if scenario == "changed":
+        if scenario in ("changed", "untagged"):
             return (
                 len(seen) == 3
                 and (second, second_pin) == (cut, '"v1"')
@@ -253,6 +372,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 )
             self.reply(206, b"\x01" if valid else b"\x00", Content_Range="bytes 0-0/1")
             return
+        if "/odd/" in path:
+            self.odd(path.rsplit("/odd/", 1)[1])
+            return
         if "/ends/" in path:
             self.ends(path)
             return
@@ -297,8 +419,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             Handler.download_retries += 1
             self.reply(503, b"try again", Retry_After="0")
             return
-        if path == "/scatter-retry" and Handler.scatter_retries == 0:
-            Handler.scatter_retries += 1
+        if path.startswith("/scatter-retry/") and self.first_time(path):
             self.reply(503, b"try again", Retry_After="0")
             return
         if path == "/retry-after-deadline":
@@ -428,7 +549,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 current = self.headers.get("x-amz-security-token")
             if current != "fresh":
                 if authorization.startswith("AWS4-HMAC-SHA256 "):
-                    self.reply(403, b"<Error><Code>ExpiredToken</Code></Error>")
+                    self.reply(400, b"<Error><Code>ExpiredToken</Code></Error>")
                 else:
                     self.reply(401, b"expired")
                 return

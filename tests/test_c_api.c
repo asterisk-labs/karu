@@ -145,6 +145,10 @@ int main(void) {
     karu_req missing_buffer = {locator, 0, 1, NULL, NULL, NULL};
     if (karu_client_fetch(client, &missing_buffer, 1) != KARU_ERR_INVALID)
         return 49;
+    karu_req split_header = {locator, 0, 1, &byte, NULL, "\"v1\"\r\nX-Injected: 1"};
+    if (karu_client_fetch(client, &split_header, 1) != KARU_ERR_INVALID ||
+        strstr(karu_last_error(), "invalid ETag") == NULL)
+        return 90;
     if (karu_batch_next(NULL, &done, 0) != KARU_ERR_INVALID)
         return 50;
     if (karu_client_submit(client, NULL, 0, &batch) != KARU_OK || batch == NULL)

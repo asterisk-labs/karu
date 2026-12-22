@@ -143,6 +143,21 @@ void test_azure_request() {
         }
     }
 
+    // The credentials of a provider are not completed with secrets from the options.
+    ProviderCredentials provided;
+    provided.bearer_token = "provided";
+    karu::ConfigBuilder sas_option(false);
+    OK(sas_option.set("AZURE_STORAGE_ACCOUNT", "account"));
+    OK(sas_option.set("AZURE_STORAGE_SAS_TOKEN", "sv=option"));
+    karu::RequestBuilder provided_builder(must_freeze(sas_option));
+    auto provided_request =
+        provided_builder.materialize(azure, ResolvedCredentials{provided}, 0, 1);
+    OK(provided_request.has_value());
+    if (provided_request) {
+        EQS(provided_request->url, "https://account.blob.core.windows.net/container/a%20b");
+        EQS(header(*provided_request, "Authorization"), "Bearer provided");
+    }
+
     // Tokens come from credential servers; one carrying CR/LF must not split a header.
     ProviderCredentials injected;
     injected.account_name = "account";

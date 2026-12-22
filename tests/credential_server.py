@@ -162,10 +162,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
                            "text/xml")
             return
 
-        # AWS instance metadata, reached through KARU_HTTP_PROXY. The token is
-        # issued and the role listing is left to the 404 fallback.
-        if path == "/latest/api/token" and self.command == "PUT":
-            self.send_text(200, "imds-session-token")
+        # AWS instance metadata. One service has a role and the other has none.
+        if path in ("/imds/latest/api/token", "/imds-without-role/latest/api/token") \
+                and self.command == "PUT" \
+                and self.headers.get("X-aws-ec2-metadata-token-ttl-seconds"):
+            self.send_text(200, "imds-session-token\n")
+            return
+        roles = "/imds/latest/meta-data/iam/security-credentials/"
+        if path.startswith(roles):
+            if self.headers.get("X-aws-ec2-metadata-token") != "imds-session-token":
+                self.send_text(401, "")
+            elif path == roles:
+                self.send_text(200, "instance-role\n")
+            elif path == roles + "instance-role":
+                self.send_json(200, {"Code": "Success",
+                                     "AccessKeyId": "ASIAINSTANCE",
+                                     "SecretAccessKey": "instance-secret",
+                                     "Token": "instance-token",
+                                     "Expiration": iso8601(3600)})
+            else:
+                self.send_text(404, "")
             return
 
         # AWS container credentials (ECS and EKS pod identity).
@@ -274,6 +290,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_json(403, {"error": "identity denied"})
             return
 
+        # A service that recovers after one refusal.
+        if path == "/busy/once":
+            with _lock:
+                first = sum(1 for entry in _requests if entry["path"] == path) == 1
+            self.send_text(503 if first else 200, "busy" if first else "ready")
+            return
+
         # Plain HTTP behaviours used by the transport coverage cases.
         if path == "/oversized":
             # Past the 1 MiB ceiling collect_body enforces on credential replies.
@@ -344,6 +367,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self.route(self.read_body())
+
+    def do_CONNECT(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+        # As a proxy the fixture records the target and opens no tunnel.
+        self.record(b"")
+        self.send_text(403, "no tunnels")
 
     def log_message(self, _format: str, *_args: object) -> None:
         pass

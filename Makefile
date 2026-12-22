@@ -17,7 +17,7 @@ COVERAGE_BUILD ?= build-coverage
 BENCHMARK_BUILD ?= build-benchmarks
 FUZZ_BUILD     ?= build-fuzz
 FUZZ_TIME      ?= 60
-FUZZERS        := resolve http_response credential_response ini
+FUZZERS        := resolve http_response http_transfer credential_response ini
 PACKAGE_BUILD  ?= $(BUILD)/package-test
 
 SYSTEM_NAME := $(shell uname -s 2>/dev/null)

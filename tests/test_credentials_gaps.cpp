@@ -37,7 +37,6 @@ void null_accessors() {
     karu_locator_free(nullptr);
     karu_batch_free(nullptr);
     karu_free(nullptr);
-    OK(true);
 }
 
 void oauth_response_shapes() {
@@ -263,6 +262,52 @@ void credential_cache_generations() {
     EQ(custom.calls.load(std::memory_order_relaxed), 2);
 }
 
+void credential_cache_failed_refresh() {
+    SECTION("credential cache after a failed refresh");
+    // The provider answers once and then only fails, as during an outage.
+    struct Outage {
+        int calls = 0;
+        karu_status later = KARU_ERR_CREDENTIALS;
+    } outage;
+    const auto provider = [](void* data, karu_credentials_kind, const char*,
+                             karu_credentials* out) -> karu_status {
+        auto& state = *static_cast<Outage*>(data);
+        if (++state.calls > 1)
+            return state.later;
+        out->bearer_token = "first";
+        out->cache_prefix = "/vsigs/bucket";
+        out->expires_at = 10'000;
+        return KARU_OK;
+    };
+    ConfigBuilder builder(false);
+    OK(builder.set_provider(KARU_CREDENTIALS_GCS, provider, &outage, nullptr));
+    const ConfigSnapshot config = must_freeze(builder);
+    std::int64_t now = 1'000;
+    CredentialCache cache([&] { return now; });
+    const auto resolve = [&] {
+        return cache.custom(config, KARU_CREDENTIALS_GCS, "/vsigs/bucket/k");
+    };
+    OK(resolve().has_value());
+
+    // Due for a refresh and still valid: a failure keeps them, and so does a
+    // provider that succeeds with nothing.
+    now = 9'999;
+    for (const karu_status later : {KARU_ERR_CREDENTIALS, KARU_OK}) {
+        outage.later = later;
+        auto kept = resolve();
+        OK(kept.has_value());
+        if (kept)
+            EQS(kept->bearer_token, "first");
+    }
+    // The failed service is not asked again for every request.
+    EQ(outage.calls, 2);
+
+    now = 10'000;
+    outage.later = KARU_ERR_CREDENTIALS;
+    OK(!resolve().has_value());
+    EQ(outage.calls, 3);
+}
+
 void credential_cache_bound() {
     SECTION("credential cache bound");
     // A provider that scopes every object to itself must not grow the cache,
@@ -313,6 +358,7 @@ void test_credential_gaps() {
     credential_process_without_access_key();
     ini_section_without_close();
     credential_cache_generations();
+    credential_cache_failed_refresh();
     credential_cache_bound();
 }
 

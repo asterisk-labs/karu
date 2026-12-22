@@ -1,5 +1,5 @@
-// Transport options that only a live endpoint can exercise: the TLS and proxy
-// knobs, the size probe's fallback when a server answers a range with a whole
+// Transport options that only a live endpoint can exercise: the proxy and user
+// agent, the size probe's fallback when a server answers a range with a whole
 // body, and malformed or cross-origin redirect targets guarded by
 // KARU_HTTP_HEADERS.
 #include "credential_support.hpp"
@@ -8,7 +8,9 @@
 
 #include <array>
 #include <cstddef>
+#include <curl/curl.h>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace karu::test {
@@ -54,36 +56,28 @@ void size_probe_without_content_range() {
         OK(missing_size.error().status == KARU_ERR_NOT_FOUND);
 }
 
-void tls_and_proxy_options() {
-    // CAINFO is inert over plain HTTP but must still be applied rather than
-    // rejected by the option setter.
-    TempTree tree("transport");
-    const std::string bundle = tree.write("ca/bundle.pem", "# not a real bundle\n");
-    {
-        const auto client = make_client({{"KARU_HTTP_CA_BUNDLE", bundle}});
-        auto object = karu::Object::parse(fixture_url("/range")).value();
-        std::vector<std::byte> buffer(64);
-        OK(client.read_into(object, 0, buffer).has_value());
-    }
+// Reads the fixture and returns the request it logged for this path.
+std::string logged_read(const std::vector<std::pair<const char*, std::string>>& options,
+                        const std::string& url, std::string_view path = "/range") {
+    reset_fixture_requests(__LINE__);
+    const auto client = make_client(options);
+    auto object = karu::Object::parse(url).value();
+    std::vector<std::byte> buffer(64);
+    auto read = client.read_into(object, 0, buffer);
+    if (!read)
+        fail(__LINE__, url + ": " + read.error().message);
+    return last_request(path);
+}
 
-    // CAPATH is not universally available: Schannel, which the Windows CI job
-    // builds against, answers CURLE_NOT_BUILT_IN. Either outcome is correct, so
-    // assert that the option is wired rather than that it succeeds.
-    {
-        const auto client = make_client({{"KARU_HTTP_CA_PATH", tree.root()}});
-        auto object = karu::Object::parse(fixture_url("/range")).value();
-        std::vector<std::byte> buffer(64);
-        auto read = client.read_into(object, 0, buffer);
-        if (!read) {
-            OK(read.error().status == KARU_ERR_NETWORK);
-            OK(read.error().message.find("CURLOPT_CAPATH") != std::string::npos);
-        } else {
-            OK(read.has_value());
-        }
-    }
+// tests/test_tls.cpp covers the CA options, which plain HTTP never uses.
+void proxy_and_user_agent_options() {
+    // The host does not exist, so only the proxy can have answered.
+    const std::string proxied = logged_read(
+        {{"KARU_HTTP_PROXY", fixture_url("")}, {"KARU_HTTP_PROXY_CREDENTIALS", "user:secret"}},
+        "http://object.invalid/range", "http://object.invalid/range");
+    EQS(request_field(proxied, "proxy-authorization"), "Basic dXNlcjpzZWNyZXQ=");
 
-    // A proxy that refuses connections must surface as a network failure, which
-    // is the only proof the option reached libcurl.
+    // An error about the proxy never shows its password.
     {
         const auto client = make_client({{"KARU_HTTP_PROXY", "http://127.0.0.1:9"},
                                          {"KARU_HTTP_PROXY_CREDENTIALS", "user:secret"},
@@ -93,25 +87,19 @@ void tls_and_proxy_options() {
         std::vector<std::byte> buffer(64);
         auto read = client.read_into(object, 0, buffer);
         OK(!read.has_value());
-        if (!read) {
-            // The proxy address must never appear with its password attached.
+        if (!read)
             OK(read.error().message.find("secret") == std::string::npos);
-        }
     }
 
-    // A user agent can be replaced or removed outright.
-    {
-        const auto client = make_client({{"KARU_HTTP_USER_AGENT", "karu-test-agent/1"}});
-        auto object = karu::Object::parse(fixture_url("/range")).value();
-        std::vector<std::byte> buffer(32);
-        OK(client.read_into(object, 0, buffer).has_value());
-    }
-    {
-        const auto client = make_client({{"KARU_HTTP_USER_AGENT", ""}});
-        auto object = karu::Object::parse(fixture_url("/range")).value();
-        std::vector<std::byte> buffer(32);
-        OK(client.read_into(object, 0, buffer).has_value());
-    }
+    EQS(request_field(logged_read({}, fixture_url("/range")), "user-agent"),
+        std::string("karu/") + karu_version_string());
+    EQS(request_field(
+            logged_read({{"KARU_HTTP_USER_AGENT", "karu-test-agent/1"}}, fixture_url("/range")),
+            "user-agent"),
+        "karu-test-agent/1");
+    EQS(request_field(logged_read({{"KARU_HTTP_USER_AGENT", ""}}, fixture_url("/range")),
+                      "user-agent"),
+        "");
 }
 
 void redirect_origin_validation() {
@@ -168,32 +156,27 @@ void redirect_origin_validation() {
 }
 
 void negotiated_http_versions() {
-    // Only AUTO and 1.1 always work: libcurl without HTTP/2, as vcpkg builds it
-    // for the Windows job, rejects the HTTP/2 constants at setopt time.
-    for (const char* version : {"AUTO", "1.1"}) {
-        const auto client = make_client({{"KARU_HTTP_VERSION", version}});
-        auto object = karu::Object::parse(fixture_url("/range")).value();
-        std::vector<std::byte> buffer(48);
-        auto read = client.read_into(object, 16, buffer);
-        if (!read)
-            fail(__LINE__, std::string(version) + ": " + read.error().message);
-        OK(read.has_value());
-    }
-    // The HTTP/2 spellings must be accepted by the configuration layer and then
-    // either work or fail as a network error. What must never happen is a
-    // configuration rejection, which would mean the option never reached curl.
-    for (const char* version : {"2", "2TLS", "2PRIOR_KNOWLEDGE"}) {
+    const auto read_with = [](const char* version) {
         const auto client = make_client({{"KARU_HTTP_VERSION", version},
                                          {"KARU_MAX_ATTEMPTS", "1"},
                                          {"KARU_CONNECT_TIMEOUT", "2"}});
         auto object = karu::Object::parse(fixture_url("/range")).value();
         std::vector<std::byte> buffer(48);
-        auto read = client.read_into(object, 0, buffer);
-        if (!read)
-            OK(read.error().status == KARU_ERR_NETWORK);
-        else
-            OK(read.has_value());
-    }
+        return client.read_into(object, 16, buffer);
+    };
+    OK(read_with("AUTO").has_value());
+    OK(read_with("1.1").has_value());
+
+    // Plain HTTP keeps HTTP/1.1 unless the client claims to know better, which
+    // this fixture then refuses. libcurl without HTTP/2, as vcpkg builds it for
+    // the Windows job, refuses all three options.
+    const bool http2 = (curl_version_info(CURLVERSION_NOW)->features & CURL_VERSION_HTTP2) != 0;
+    OK(read_with("2").has_value() == http2);
+    OK(read_with("2TLS").has_value() == http2);
+    const auto claimed = read_with("2PRIOR_KNOWLEDGE");
+    OK(!claimed.has_value());
+    if (!claimed && !http2)
+        OK(claimed.error().message.find("CURLOPT_HTTP_VERSION") != std::string::npos);
 }
 
 void size_probe_without_credentials() {
@@ -225,7 +208,7 @@ void test_transport_options() {
     SECTION("transport options, size fallback and redirect origins");
     size_probe_without_content_range();
     size_probe_without_credentials();
-    tls_and_proxy_options();
+    proxy_and_user_agent_options();
     negotiated_http_versions();
     redirect_origin_validation();
 }

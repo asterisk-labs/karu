@@ -29,7 +29,7 @@ ABI in `include/karu/karu.h`; `include/karu/karu.hpp` is a header-only C++ facad
 ## Validation
 
 - `make test` builds with warnings as errors and runs the component, C API, agent-skill,
-  loopback HTTP and credential suites (the last two need Python 3). The emulator suite
+  loopback HTTP and credential suites, and needs Python 3. The emulator suite
   skips unless a service is active. If CMake cannot find OpenSSL on macOS, add
   `CMAKE_FLAGS=-DOPENSSL_ROOT_DIR=$(brew --prefix openssl@3)`.
 - Run `make test-asan` and `make test-tsan` for changes to the engine, batches,

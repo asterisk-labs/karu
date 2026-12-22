@@ -56,6 +56,7 @@ void reset_fixture_requests(int line);
 // The most recent logged request for a route, and one of its fields: "path",
 // "method", "body" or a lowercase header name.
 [[nodiscard]] std::string last_request(std::string_view route);
+[[nodiscard]] int count_requests(std::string_view route);
 [[nodiscard]] std::string request_field(std::string_view entry, std::string_view name);
 
 [[nodiscard]] ConfigBuilder empty_builder();

@@ -30,12 +30,13 @@ src/client.hpp                 karu_client: snapshot plus lazily created Engine,
 src/request_builder.{hpp,cpp}  signed or anonymous decision; per-attempt request materialization
 src/credential_cache.{hpp,cpp} scoped credential cache, single flight, refresh, invalidation
 src/error.{hpp,cpp}            thread-local 512-byte message buffer
-src/platform.{hpp,cpp}         process id, timegm, UTF-8 paths, positional file reads
+src/platform.{hpp,cpp}         process id, UTF-8 paths, positional file reads, atomic output files
 src/process.{hpp,cpp}          credential_process runner (posix_spawn, CreateProcess plus job object)
 src/text.hpp                   concat, redact_url
 src/runtime/planner.*          validation, grouping, coalescing into Transfer and Part
 src/runtime/engine.*           event loops, file and credential workers, retries, cancellation, size
 src/runtime/transport.*        curl easy setup, header and body callbacks, scatter, size probe
+src/runtime/local_file.*       local reads and copies
 src/runtime/resolver.*         background DNS lookups and address rotation
 src/runtime/http_response.*    status mapping, transient classification, Retry-After, backoff
 src/runtime/batch.*            per-batch completion queue
@@ -58,7 +59,7 @@ SECURITY.md                    private vulnerability reporting
 
 Requirements: CMake 3.21, a C++23 compiler (CI: GCC on Ubuntu 24.04, Clang 19, AppleClang
 on macOS 15, MSVC 2022), libcurl 7.83.0 or newer, OpenSSL 3, threads. Python 3 is needed
-for the loopback HTTP and credential suites; without it CMake skips registering them.
+to build the tests, because the HTTP, TLS and credential suites run against loopback servers.
 
 ```sh
 make test                                   # configure build/ with -Werror, build, ctest

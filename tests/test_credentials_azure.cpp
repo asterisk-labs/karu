@@ -1,7 +1,7 @@
 // Azure credential discovery and the Source Cooperative profile loader.
 //
 // login.microsoftonline.com and 169.254.169.254 are hardcoded; every case pins
-// the authority to loopback or routes the IMDS probe through a loopback proxy.
+// the authority and the IMDS probe to loopback.
 #include "backends/azure_credentials.hpp"
 #include "backends/credentials.hpp"
 #include "backends/source_credentials.hpp"
@@ -111,8 +111,7 @@ std::string oauth_authority(std::string_view route) {
     return fixture_url(route) + "?authority=";
 }
 
-// libcurl applies these to loopback URLs too when CURLOPT_PROXY is unset, so an
-// exported proxy would receive fixture requests and the default IMDS probe.
+// Keep the developer's proxy out of the requests that are not local.
 inline constexpr std::array<const char*, 8> proxy_environment_names{
     "no_proxy",    "NO_PROXY",    "http_proxy", "HTTP_PROXY",
     "https_proxy", "HTTPS_PROXY", "all_proxy",  "ALL_PROXY"};
@@ -164,9 +163,35 @@ void azure_direct_credentials() {
         OK(credentials.has_value());
         if (credentials) {
             EQS(credentials->account_name, "dev");
-            OK(credentials->secret_access_key.empty());
+            EQS(credentials->secret_access_key, "a2V5");
             OK(credentials->sas_token.empty());
             OK(credentials->bearer_token.empty());
+        }
+    }
+
+    // A SAS, a token and a key are alternatives. The one set for the container
+    // wins over the client-wide ones, which can belong to another account.
+    {
+        ConfigBuilder builder = empty_builder();
+        OK(builder.set("AZURE_STORAGE_SAS_TOKEN", "sv=wide"));
+        OK(builder.set("AZURE_STORAGE_ACCESS_KEY", "d2lkZQ=="));
+        OK(builder.set_path("/vsiaz/container", "AZURE_STORAGE_ACCOUNT", "account"));
+        OK(builder.set_path("/vsiaz/container", "AZURE_STORAGE_ACCESS_KEY", "a2V5"));
+        auto credentials = backends::load_azure_credentials(must_freeze(builder), azure_path);
+        OK(credentials.has_value());
+        if (credentials) {
+            EQS(credentials->account_name, "account");
+            EQS(credentials->secret_access_key, "a2V5");
+            OK(credentials->sas_token.empty());
+        }
+        OK(builder.set_path("/vsiaz/container/blob.bin", "AZURE_STORAGE_CONNECTION_STRING",
+                            "AccountName=other;SharedAccessSignature=sv=container"));
+        credentials = backends::load_azure_credentials(must_freeze(builder), azure_path);
+        OK(credentials.has_value());
+        if (credentials) {
+            EQS(credentials->sas_token, "sv=container");
+            EQS(credentials->account_name, "other");
+            OK(credentials->secret_access_key.empty());
         }
     }
 
@@ -214,11 +239,12 @@ void azure_direct_credentials() {
         }
     }
 
-    // An empty configuration never touches IMDS. The closed proxy keeps a
-    // regression from dialling the real 169.254.169.254.
+    // An empty configuration never touches IMDS. A closed port stands in for the
+    // real service, so a regression cannot reach it.
     {
-        const auto config = frozen({{"KARU_HTTP_PROXY", "http://127.0.0.1:9"}});
-        auto credentials = backends::load_azure_credentials(config, azure_path);
+        const auto config = frozen({});
+        auto credentials =
+            backends::load_azure_credentials(config, azure_path, "http://127.0.0.1:9");
         OK(credentials.has_value());
         if (credentials) {
             OK(credentials->account_name.empty());
@@ -229,9 +255,9 @@ void azure_direct_credentials() {
         }
     }
     {
-        const auto config = frozen(
-            {{"AZURE_STORAGE_ACCOUNT", "account"}, {"KARU_HTTP_PROXY", "http://127.0.0.1:9"}});
-        auto credentials = backends::load_azure_credentials(config, azure_path);
+        const auto config = frozen({{"AZURE_STORAGE_ACCOUNT", "account"}});
+        auto credentials =
+            backends::load_azure_credentials(config, azure_path, "http://127.0.0.1:9");
         OK(credentials.has_value());
         if (credentials) {
             EQS(credentials->account_name, "account");
@@ -371,6 +397,30 @@ void azure_federated_token_file_errors() {
     SECTION("azure federated token file");
     TempTree tree("azure_token_file");
 
+    // A cluster can set the token file in every container, so the secret wins
+    // unless the file is set more specifically.
+    {
+        const std::string token = tree.write("token.jwt", "federated\n");
+        ConfigBuilder builder = empty_builder();
+        OK(builder.set("AZURE_TENANT_ID", "tenant"));
+        OK(builder.set("AZURE_CLIENT_ID", "app"));
+        OK(builder.set("AZURE_CLIENT_SECRET", "secret"));
+        OK(builder.set("AZURE_FEDERATED_TOKEN_FILE", token.c_str()));
+        OK(builder.set("AZURE_AUTHORITY_HOST", oauth_authority("/oauth/ok").c_str()));
+        const auto sent = [&] {
+            reset_fixture_requests(__LINE__);
+            OK(backends::load_azure_credentials(must_freeze(builder), azure_path).has_value());
+            return fixture_request_body(__LINE__, "/_requests");
+        };
+        const std::string with_secret = sent();
+        expect_logged(__LINE__, with_secret, "&client_secret=secret&");
+        expect_not_logged(__LINE__, with_secret, "client_assertion");
+        OK(builder.set_path("/vsiaz/container", "AZURE_FEDERATED_TOKEN_FILE", token.c_str()));
+        const std::string with_token = sent();
+        expect_logged(__LINE__, with_token, "&client_assertion=federated&");
+        expect_not_logged(__LINE__, with_token, "client_secret");
+    }
+
     {
         const std::string missing = tree.absent("does-not-exist.jwt");
         const auto config = frozen({{"AZURE_TENANT_ID", "tenant"},
@@ -463,7 +513,7 @@ void azure_app_service_identity() {
         expect_logged(__LINE__, log,
                       logged_path("/azure/identity/no-expiry?existing=1&api-version=2019-08-01"
                                   "&resource=https%3A%2F%2Fcustom.resource.test%2F"
-                                  "&msi_res_id=%2Fsubscriptions%2Fx%2Fy"));
+                                  "&mi_res_id=%2Fsubscriptions%2Fx%2Fy"));
         expect_not_logged(__LINE__, log, "x-identity-header");
     }
 
@@ -611,20 +661,17 @@ void azure_imds_endpoint() {
 void azure_default_imds_endpoint() {
     SECTION("azure default imds endpoint");
 
-    // A loopback CURLOPT_PROXY keeps libcurl off 169.254.169.254. The default
-    // probe needs the environment layer, hence ConfigBuilder(true).
-    const auto probe_through_proxy = [](const std::string& proxy) {
+    // The default probe needs the environment layer, hence ConfigBuilder(true).
+    const auto probe = [](const std::string& default_endpoint) {
         ScrubbedEnvironment environment;
-        ConfigBuilder builder(true);
-        if (!builder.set("KARU_HTTP_PROXY", proxy.c_str()))
-            fail(__LINE__, "could not set KARU_HTTP_PROXY");
-        return backends::load_azure_credentials(must_freeze(builder), azure_path);
+        return backends::load_azure_credentials(must_freeze(ConfigBuilder(true)), azure_path,
+                                                default_endpoint);
     };
 
     // A probe that cannot connect is swallowed, because the caller never asked
     // for this endpoint.
     {
-        auto credentials = probe_through_proxy("http://127.0.0.1:9");
+        auto credentials = probe("http://127.0.0.1:9");
         OK(credentials.has_value());
         if (credentials) {
             OK(credentials->bearer_token.empty());
@@ -633,18 +680,17 @@ void azure_default_imds_endpoint() {
         }
     }
 
-    // So is a non-2xx: the fixture has no route for the link-local path and
-    // answers 404, which must still fall through to the empty credentials.
+    // So is a non-2xx, which must still fall through to the empty credentials.
     {
         reset_fixture_requests(__LINE__);
-        auto credentials = probe_through_proxy(fixture_url(""));
+        auto credentials = probe(fixture_url("/metadata/identity/oauth2/token"));
         OK(credentials.has_value());
         if (credentials) {
             OK(credentials->bearer_token.empty());
             EQ(credentials->expires_at, 0);
         }
         expect_logged(__LINE__, fixture_request_body(__LINE__, "/_requests"),
-                      logged_path("http://169.254.169.254/metadata/identity/oauth2/token"
+                      logged_path("/metadata/identity/oauth2/token"
                                   "?api-version=2018-02-01"
                                   "&resource=https%3A%2F%2Fstorage.azure.com%2F"));
     }
@@ -670,8 +716,7 @@ void source_direct_credentials() {
         }
     }
 
-    constexpr std::string_view together =
-        "/vsisource/account/product/object.bin: Source access key and secret must be set together";
+    constexpr std::string_view together = "Source access key and secret must be set together";
     {
         const auto config = frozen({{"SOURCE_ACCESS_KEY_ID", "SOURCEKEY"}});
         expect_failure(__LINE__, backends::load_source_credentials(config, source_path),
@@ -688,8 +733,7 @@ void source_profile_files() {
     SECTION("source profile files");
     TempTree tree("source_files");
 
-    // A pinned file that does not exist is an error, once per file option. The
-    // message carries no /vsisource/ prefix: it comes from the profile reader.
+    // A pinned file that does not exist is an error, once per file option.
     {
         const std::string config_file =
             tree.write("config.ini", "[profile source-coop]\nregion = us-west-2\n");
@@ -723,7 +767,7 @@ void source_profile_files() {
                                     {"SOURCE_SESSION_TOKEN", "orphan-session"}});
         expect_failure(__LINE__, backends::load_source_credentials(config, source_path),
                        KARU_ERR_CREDENTIALS,
-                       "/vsisource/account/product/object.bin: Source profile 'source-coop' "
+                       "Source profile 'source-coop' "
                        "was not found");
     }
 
@@ -736,7 +780,7 @@ void source_profile_files() {
                                     {"SOURCE_SHARED_CREDENTIALS_FILE", credentials_file}});
         expect_failure(__LINE__, backends::load_source_credentials(config, source_path),
                        KARU_ERR_CREDENTIALS,
-                       "/vsisource/account/product/object.bin: Source profile 'source-coop' "
+                       "Source profile 'source-coop' "
                        "did not provide credentials");
     }
 

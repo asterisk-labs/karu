@@ -224,9 +224,6 @@ jobs:
     name: Coverage
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: read
-      id-token: write
     steps:
       - name: Check out Karu
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -244,8 +241,36 @@ jobs:
       - name: Measure coverage
         run: make coverage JOBS=4
 
-      - name: Upload coverage
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      - name: Keep the report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: build-coverage/coverage.xml
+          if-no-files-found: error
+
+  # Only this job may request a token, and it never runs the code of a pull request.
+  upload-coverage:
+    name: Upload coverage
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out Karu
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: coverage
+          path: build-coverage
+
+      - name: Send it to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           files: build-coverage/coverage.xml

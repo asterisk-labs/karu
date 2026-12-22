@@ -25,9 +25,9 @@ karu_req -> validate -> group by object -> merge neighbours -> Transfer { Part, 
 
   local files:      file queue -> 4 file workers (positional reads)
   S3, GCS, Azure,   credential queue -> 4 credential workers -> HTTP queue
-  Source:
-  HTTP, Hugging     HTTP queue
+  Source, Hugging
   Face:
+  HTTP:             HTTP queue
                     HTTP queue -> KARU_IO_THREADS event loops (curl multi each; together
                                   at most KARU_CONCURRENCY active)
 
@@ -217,8 +217,9 @@ Corrections that do not consume attempts, each at most once per transfer:
 
 Deadline:
 
-- `KARU_REQUEST_TIMEOUT` (default 120 seconds) starts when the transfer first needs
-  credentials or first starts, and covers every lookup, attempt and wait.
+- `KARU_REQUEST_TIMEOUT` (default 120 seconds) covers the credential lookup and then,
+  once an I/O loop starts the transfer, every attempt and wait. Time spent in a queue does
+  not count.
 - If the next delay does not fit in what remains, the read fails at once with
   `KARU_TIMEOUT`: `request timeout leaves no time for another attempt`. An expired
   deadline gives `request timeout exceeded`.

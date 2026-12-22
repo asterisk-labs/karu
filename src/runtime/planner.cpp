@@ -1,5 +1,6 @@
 #include "planner.hpp"
 
+#include "../error.hpp"
 #include "../text.hpp"
 
 #include <algorithm>
@@ -24,21 +25,19 @@ bool same_resource(const Request& left, const Request& right) {
     // they address the same object.
     return left.locator->resolved.backend == right.locator->resolved.backend &&
            left.locator->resolved.canonical_uri == right.locator->resolved.canonical_uri &&
-           left.if_match == right.if_match;
+           left.if_match == right.if_match && left.object_size == right.object_size;
 }
 
 bool resource_less(const Request& left, const Request& right) {
     return std::tie(left.locator->resolved.backend, left.locator->resolved.canonical_uri,
-                    left.if_match) < std::tie(right.locator->resolved.backend,
-                                              right.locator->resolved.canonical_uri,
-                                              right.if_match);
+                    left.if_match, left.object_size) <
+           std::tie(right.locator->resolved.backend, right.locator->resolved.canonical_uri,
+                    right.if_match, right.object_size);
 }
 
 std::string range_error(const Request& request, std::string_view reason) {
-    const auto& resolved = request.locator->resolved;
-    const std::string uri = resolved.backend == Backend::Http ? redact_url(resolved.canonical_uri)
-                                                              : resolved.canonical_uri;
-    return concat(uri, ": range [", request.offset, ", +", request.length, ") ", reason);
+    return concat(shown_uri(request.locator->resolved), ": range [", request.offset, ", +",
+                  request.length, ") ", reason);
 }
 
 std::optional<ValidatedRequest> validate(const Request& request, std::string& error) {
@@ -139,6 +138,7 @@ TransferPlan plan_transfers(BatchCore& batch, std::span<const Request> requests,
         transfer->offset = head.absolute_offset;
         transfer->length = head.request->length;
         transfer->if_match = head.request->if_match;
+        transfer->object_size = head.request->object_size;
         if (head.request->locator->resolved.backend != Backend::File)
             transfer->exchange = std::make_unique<HttpExchange>();
         Part first_part{};
@@ -191,6 +191,7 @@ TransferPlan plan_transfers(BatchCore& batch, std::span<const Request> requests,
 
         for (Part& part : transfer->parts) {
             if (!allocate_part(part)) {
+                set_error("out of memory allocating a read buffer");
                 status = KARU_ERR_NOMEM;
                 return plan;
             }

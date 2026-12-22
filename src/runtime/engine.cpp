@@ -7,6 +7,7 @@
 #include "../platform.hpp"
 #include "../text.hpp"
 #include "http_response.hpp"
+#include "local_file.hpp"
 #include "planner.hpp"
 #include "transport.hpp"
 
@@ -87,68 +88,32 @@ std::string timeout_detail(const Transfer& transfer,
     return concat(redact_url(uri), ": ", reason);
 }
 
-std::string shown_uri(const Resolved& resolved) {
-    return resolved.backend == Backend::Http ? redact_url(resolved.canonical_uri)
-                                             : resolved.canonical_uri;
-}
-
-std::uint64_t visible_size(const Resolved& resolved, std::uint64_t total) noexcept {
-    if (resolved.window_length != TO_END)
-        return resolved.window_length;
-    return total > resolved.window_offset ? total - resolved.window_offset : 0;
-}
-
 std::size_t at_most(std::size_t length, std::uint64_t limit) noexcept {
     return static_cast<std::size_t>(std::min<std::uint64_t>(length, limit));
 }
 
 karu_status short_read(const Resolved& resolved, std::uint64_t first, std::uint64_t length,
                        std::uint64_t got) {
-    set_error(concat(shown_uri(resolved), ": object ended at byte ", first + got,
-                     " while reading [", first, ", +", length, ")"));
+    set_error(ended_early(resolved, first + got, first, length));
     return KARU_ERR_RANGE;
-}
-
-karu_status read_file(os::File& file, const Resolved& resolved, std::uint64_t first,
-                      std::span<std::byte> destination) {
-    std::size_t done = 0;
-    while (done < destination.size()) {
-        const auto read =
-            file.read_at(destination.data() + done, destination.size() - done, first + done);
-        if (!read) {
-            set_error(concat(resolved.target, ": ", read.error().message()));
-            return KARU_ERR_IO;
-        }
-        if (*read == 0)
-            return short_read(resolved, first, destination.size(), done);
-        done += *read;
-    }
-    return KARU_OK;
 }
 
 karu_status read_file_ends(const Resolved& resolved, std::span<std::byte> head,
                            std::span<std::byte> tail, std::uint64_t& size) {
-    const auto total = os::file_size(resolved.target);
-    if (!total) {
-        set_error(concat(resolved.target, ": ", total.error().message()));
-        return KARU_ERR_IO;
+    LocalFile file;
+    if (const karu_status status = file.open(resolved); status != KARU_OK)
+        return status;
+    const std::size_t tail_length = at_most(tail.size(), file.size());
+    if (const karu_status status = file.read(0, head.first(at_most(head.size(), file.size())));
+        status != KARU_OK) {
+        return status;
     }
-    os::File file;
-    if (const std::error_code opened = file.open(resolved.target)) {
-        set_error(concat(resolved.target, ": ", opened.message()));
-        return KARU_ERR_IO;
+    if (const karu_status status = file.read(file.size() - tail_length, tail.first(tail_length));
+        status != KARU_OK) {
+        return status;
     }
-    const std::uint64_t visible = visible_size(resolved, *total);
-    const std::size_t tail_length = at_most(tail.size(), visible);
-    karu_status status = read_file(file, resolved, resolved.window_offset,
-                                   head.first(at_most(head.size(), visible)));
-    if (status == KARU_OK) {
-        status = read_file(file, resolved, resolved.window_offset + visible - tail_length,
-                           tail.first(tail_length));
-    }
-    if (status == KARU_OK)
-        size = visible;
-    return status;
+    size = file.size();
+    return KARU_OK;
 }
 
 // Replies to separate requests must describe one version of the object.
@@ -443,6 +408,8 @@ void Engine::recycle_handle(IoLoop& loop, Transfer& transfer) noexcept {
     if (!transfer.easy)
         return;
     curl_easy_reset(transfer.easy.get());
+    // A reset keeps this pointer, and the list dies with the transfer.
+    curl_easy_setopt(transfer.easy.get(), CURLOPT_RESOLVE, static_cast<curl_slist*>(nullptr));
     try {
         loop.easy_pool.push_back(std::move(transfer.easy));
     } catch (...) {
@@ -481,9 +448,8 @@ void Engine::deliver(Transfer& transfer, karu_status status, std::string_view de
             if (status == KARU_OK && completion.got < part.length) {
                 completion.status = KARU_ERR_RANGE;
                 completion.detail =
-                    concat(shown_uri(transfer.locator->resolved), ": object ended at byte ",
-                           transfer.offset + transfer.received, " while reading [",
-                           transfer.offset + part.relative_offset, ", +", part.length, ")");
+                    ended_early(transfer.locator->resolved, transfer.offset + transfer.received,
+                                transfer.offset + part.relative_offset, part.length);
             } else {
                 completion.detail = detail;
             }
@@ -788,6 +754,8 @@ void Engine::io_loop(IoLoop& loop) {
             }
             // Every push below leaves the transfer here when it throws.
             try {
+                if (result == CURLE_OK)
+                    transport::finish_response(*transfer);
                 if (transport::succeeded(*transfer, result)) {
                     recycle_handle(loop, *transfer);
                     finish_transfer(std::move(transfer), KARU_OK);
@@ -1032,43 +1000,93 @@ void Engine::credential_loop() {
             transfer = std::move(credential_queue_.front());
             credential_queue_.pop_front();
         }
+        transfer->exchange->lookup_started = RequestDeadline::Clock::now();
 
-        if (transfer->batch->is_cancelled()) {
-            discard_transfer(std::move(transfer));
+        // Transfers that need the same lookup wait for one worker, so a slow
+        // helper leaves the others free. The lookup outlives a cancelled batch,
+        // so it holds the locator and not the transfer.
+        const std::shared_ptr<const Locator> locator = transfer->locator;
+        std::string name;
+        std::vector<std::unique_ptr<Transfer>> waiting;
+        std::expected<ResolvedCredentials, RequestError> credentials;
+        try {
+            name = request_builder_.credential_lookup(*locator);
+            if (name.empty()) {
+                waiting.push_back(std::move(transfer));
+            } else {
+                std::lock_guard lock(queue_mutex_);
+                // cancel() marks the batch before it takes this lock.
+                if (transfer->batch->is_cancelled()) {
+                    discard_transfer(std::move(transfer));
+                    continue;
+                }
+                const auto [lookup, first] = credential_lookups_.try_emplace(name);
+                try {
+                    lookup->second.push_back(std::move(transfer));
+                } catch (...) {
+                    if (first)
+                        credential_lookups_.erase(lookup);
+                    throw;
+                }
+                if (!first)
+                    continue;
+            }
+        } catch (...) {
+            finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
+                            "out of memory resolving credentials");
             continue;
         }
 
-        transfer->exchange->deadline.start(options_.request_timeout_seconds);
         try {
-            auto credentials = request_builder_.resolve_credentials(*transfer->locator);
-            if (!credentials) {
-                finish_transfer(std::move(transfer), credentials.error().status,
-                                credentials.error().message);
-                continue;
-            }
-            if (transfer->batch->is_cancelled()) {
-                discard_transfer(std::move(transfer));
-                continue;
-            }
-            if (transfer->exchange->deadline.expired()) {
-                const std::string detail = timeout_detail(*transfer);
-                finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
-                continue;
-            }
+            credentials = request_builder_.resolve_credentials(*locator);
+        } catch (...) {
+            // Loaders report their own failures, so this is an allocation.
+            credentials = std::unexpected(RequestError{KARU_ERR_NOMEM, {}});
+        }
+        if (!name.empty()) {
+            std::lock_guard lock(queue_mutex_);
+            waiting = std::move(credential_lookups_.extract(name).mapped());
+        }
+        for (std::unique_ptr<Transfer>& ready : waiting)
+            continue_with(std::move(ready), credentials);
+    }
+}
 
-            transfer->exchange->credentials = std::move(*credentials);
+void Engine::continue_with(
+    std::unique_ptr<Transfer> transfer,
+    const std::expected<ResolvedCredentials, RequestError>& credentials) noexcept {
+    try {
+        if (transfer->batch->is_cancelled()) {
+            discard_transfer(std::move(transfer));
+        } else if (!credentials) {
+            const RequestError error = credential_error(*transfer->locator, credentials.error());
+            finish_transfer(std::move(transfer), error.status,
+                            error.message.empty() ? "out of memory resolving credentials"
+                                                  : std::string_view(error.message));
+        } else if (transfer->exchange->deadline.expired()) {
+            const std::string detail = timeout_detail(*transfer);
+            finish_transfer(std::move(transfer), KARU_TIMEOUT, detail);
+        } else {
+            transfer->exchange->deadline.charge(RequestDeadline::Clock::now() -
+                                                transfer->exchange->lookup_started);
+            transfer->exchange->credentials = *credentials;
             transfer->exchange->credentials_ready = true;
             queue_http(std::move(transfer));
-        } catch (const std::bad_alloc&) {
-            finish_transfer(std::move(transfer), KARU_ERR_NOMEM,
-                            "out of memory resolving credentials");
-        } catch (const std::exception& error) {
-            finish_transfer(std::move(transfer), KARU_ERR_CREDENTIALS,
-                            "could not resolve credentials: ", error.what());
-        } catch (...) {
-            finish_transfer(std::move(transfer), KARU_ERR_CREDENTIALS,
-                            "could not resolve credentials: unknown C++ exception");
         }
+    } catch (...) {
+        finish_transfer(std::move(transfer), KARU_ERR_NOMEM, "out of memory resolving credentials");
+    }
+}
+
+template <typename Queue> void Engine::discard_from(Queue& queue, const BatchCore& batch) {
+    for (auto iterator = queue.begin(); iterator != queue.end();) {
+        if ((*iterator)->batch != &batch) {
+            ++iterator;
+            continue;
+        }
+        auto transfer = std::move(*iterator);
+        iterator = queue.erase(iterator);
+        discard_transfer(std::move(transfer));
     }
 }
 
@@ -1086,37 +1104,15 @@ void Engine::cancel(BatchCore& batch) {
 
     {
         std::lock_guard lock(queue_mutex_);
-        for (auto iterator = file_queue_.begin(); iterator != file_queue_.end();) {
-            if ((*iterator)->batch != &batch) {
-                ++iterator;
-                continue;
-            }
-            auto transfer = std::move(*iterator);
-            iterator = file_queue_.erase(iterator);
-            discard_transfer(std::move(transfer));
-        }
-        for (auto iterator = credential_queue_.begin(); iterator != credential_queue_.end();) {
-            if ((*iterator)->batch != &batch) {
-                ++iterator;
-                continue;
-            }
-            auto transfer = std::move(*iterator);
-            iterator = credential_queue_.erase(iterator);
-            discard_transfer(std::move(transfer));
-        }
+        discard_from(file_queue_, batch);
+        discard_from(credential_queue_, batch);
+        for (auto& [name, waiting] : credential_lookups_)
+            discard_from(waiting, batch);
     }
 
     {
         std::lock_guard lock(http_mutex_);
-        for (auto iterator = http_queue_.begin(); iterator != http_queue_.end();) {
-            if ((*iterator)->batch != &batch) {
-                ++iterator;
-                continue;
-            }
-            auto transfer = std::move(*iterator);
-            iterator = http_queue_.erase(iterator);
-            discard_transfer(std::move(transfer));
-        }
+        discard_from(http_queue_, batch);
         http_backlog_.store(http_queue_.size(), std::memory_order_seq_cst);
     }
 
@@ -1136,13 +1132,15 @@ karu_status Engine::size_of(const Locator& locator, std::uint64_t& size) {
         size = locator.resolved.window_length;
         return KARU_OK;
     }
-    std::string etag;
-    return object_info(locator, size, etag);
+    ObjectState object;
+    const karu_status status = object_info(locator, object);
+    if (status == KARU_OK)
+        size = object.size;
+    return status;
 }
 
-karu_status Engine::object_info(const Locator& locator, std::uint64_t& size, std::string& etag) {
+karu_status Engine::object_info(const Locator& locator, ObjectState& object) {
     const auto& resolved = locator.resolved;
-    etag.clear();
 
     if (resolved.backend == Backend::File) {
         const auto total = os::file_size(resolved.target);
@@ -1150,7 +1148,7 @@ karu_status Engine::object_info(const Locator& locator, std::uint64_t& size, std
             set_error(concat(resolved.target, ": ", total.error().message()));
             return KARU_ERR_IO;
         }
-        size = visible_size(resolved, *total);
+        object = {.size = visible_size(resolved, *total), .total = *total, .etag = {}};
         return KARU_OK;
     }
 
@@ -1166,27 +1164,24 @@ karu_status Engine::object_info(const Locator& locator, std::uint64_t& size, std
         set_error(result.error().detail);
         return result.error().status;
     }
-    size = visible_size(resolved, result->size);
-    etag = std::move(result->etag);
+    object = {.size = visible_size(resolved, result->size),
+              .total = result->size,
+              .etag = std::move(result->etag)};
     return KARU_OK;
 }
 
 karu_status Engine::read_ends(const Locator& locator, std::span<std::byte> head,
-                              std::span<std::byte> tail, std::uint64_t& size, std::string& etag,
+                              std::span<std::byte> tail, ObjectState& object,
                               transport::RangeStats* stats) {
     using transport::ByteRange;
     using Reply = std::expected<transport::RangeReply, transport::Failure>;
     const Resolved& resolved = locator.resolved;
-    etag.clear();
     if (resolved.backend == Backend::File) {
-        const karu_status status = read_file_ends(resolved, head, tail, size);
-        if (status == KARU_OK && stats != nullptr) {
-            stats->received_bytes += at_most(head.size(), size) + at_most(tail.size(), size);
-        }
-        return status;
+        object = {};
+        return read_file_ends(resolved, head, tail, object.size);
     }
     if (head.empty() && tail.empty())
-        return object_info(locator, size, etag);
+        return object_info(locator, object);
 
     // A bounded window knows where its tail starts. Otherwise a suffix range
     // finds it, except on Azure, which answers one with the whole blob.
@@ -1252,11 +1247,12 @@ karu_status Engine::read_ends(const Locator& locator, std::span<std::byte> head,
     const std::uint64_t visible = visible_size(resolved, known.total);
     const std::size_t head_length = at_most(head.size(), visible);
     const std::size_t tail_length = at_most(tail.size(), visible);
-    etag = known.etag.empty() ? tail_reply->etag : known.etag;
+    std::string etag = known.etag.empty() ? tail_reply->etag : known.etag;
     if (tail_length > 0) {
         if (tail_sent && !tail_reply->suffix_ignored) {
             // A suffix longer than the window starts before it.
             if (by_suffix) {
+                assert(tail_reply->got >= tail_length);
                 std::memmove(tail.data(), tail.data() + (tail_reply->got - tail_length),
                              tail_length);
             }
@@ -1273,7 +1269,7 @@ karu_status Engine::read_ends(const Locator& locator, std::span<std::byte> head,
                 etag = std::move(reply->etag);
         }
     }
-    size = visible;
+    object = {.size = visible, .total = known.total, .etag = std::move(etag)};
     return KARU_OK;
 }
 

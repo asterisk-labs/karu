@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <curl/curl.h>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,8 @@ struct Request {
     void* buffer = nullptr;
     void* tag = nullptr;
     std::string if_match;
+    // Set by downloads: every response must describe an object of this size.
+    std::optional<std::uint64_t> object_size = std::nullopt;
 };
 
 struct Part {
@@ -43,6 +46,15 @@ struct EncodingHeaders {
     std::string content;
     std::string stored;
     bool transformation_warning = false;
+};
+
+// The bytes a 206 carries, and the object's size when the server knows it.
+struct ContentRange {
+    std::uint64_t first = 0;
+    std::uint64_t last = 0;
+    std::optional<std::uint64_t> total;
+
+    [[nodiscard]] std::uint64_t length() const noexcept { return last - first + 1; }
 };
 
 struct HttpBuffers {
@@ -65,26 +77,28 @@ struct HttpExchange {
 
     // Keep partial data only when a strong ETag pins it to one version.
     // resumed counts bytes retained; resume_etag supplies the pin when the
-    // caller gave none. version_changed marks a mismatched response ETag.
+    // caller gave none. version_changed marks a mismatched response ETag, and
+    // size_changed an object that no longer has the size a download started with.
     std::uint64_t resumed = 0;
     std::string resume_etag;
+    // As received, weak or strong.
     std::string response_etag;
     bool version_changed = false;
+    bool size_changed = false;
 
     std::uint64_t skip = 0;
     std::int64_t body_length = -1;
     std::uint64_t consume = 0;
     bool satisfied = false;
-    bool checked_status = false;
+    // accepted is the verdict of accept_body(), once body_checked is set.
+    bool body_checked = false;
+    bool accepted = false;
     long http_status = 0;
+    bool out_of_memory = false;
     bool redirect_blocked = false;
+    // The last Content-Range header; empty when it was malformed.
     bool content_range_seen = false;
-    bool content_range_valid = false;
-    bool content_range_matches = false;
-    std::uint64_t content_range_start = 0;
-    std::uint64_t content_range_end = 0;
-    std::uint64_t content_range_total = 0;
-    bool content_range_has_total = false;
+    std::optional<ContentRange> content_range;
     std::uint64_t range_fallback_limit = 0;
     bool range_fallback_rejected = false;
     EncodingHeaders encoding{};
@@ -95,6 +109,7 @@ struct HttpExchange {
     // Attempts that failed to resolve the host or to connect to it.
     int unreachable_attempts = 0;
     RequestDeadline deadline;
+    RequestDeadline::Clock::time_point lookup_started;
 
     int retry_after = 0;
     std::size_t error_body_size = 0;
@@ -109,6 +124,7 @@ struct Transfer {
     std::uint64_t length = 0;
     std::vector<Part> parts;
     std::string if_match;
+    std::optional<std::uint64_t> object_size;
 
     bool scattered = false;
     std::byte* sink = nullptr;

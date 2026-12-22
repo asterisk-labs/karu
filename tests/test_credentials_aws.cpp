@@ -18,6 +18,7 @@
 #include <vector>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -112,12 +113,12 @@ void direct_keys() {
     ConfigBuilder key_only = empty_builder();
     OK(key_only.set("AWS_ACCESS_KEY_ID", "AKIDONLY"));
     denied(__LINE__, load(key_only, "/vsis3/bucket/key"),
-           "/vsis3/bucket/key: AWS access key and secret must be set together");
+           "AWS access key and secret must be set together");
 
     ConfigBuilder secret_only = empty_builder();
     OK(secret_only.set("AWS_SECRET_ACCESS_KEY", "secret-only"));
     denied(__LINE__, load(secret_only, "s3://bucket/key"),
-           "s3://bucket/key: AWS access key and secret must be set together");
+           "AWS access key and secret must be set together");
 }
 
 void profile_files() {
@@ -194,17 +195,19 @@ void profile_values() {
         tree.write("config", "orphan = 1\n; comment\n# another\n[profile work]\n"
                              "region = us-east-2\naws_access_key_id = FROM_CONFIG\n"
                              "aws_secret_access_key = from-config\n"
+                             "aws_session_token = from-config\n"
+                             "credential_process = exit 9\n"
                              "stray line with no separator\n");
     const std::string credentials_path =
         tree.write("credentials", "[work]\nAWS_ACCESS_KEY_ID = FROM_CREDENTIALS\n"
-                                  "aws_session_token = sess-from-credentials\n");
+                                  "aws_secret_access_key = from-credentials\n");
     ConfigBuilder merged = empty_builder();
     OK(merged.set("AWS_CONFIG_FILE", config_path.c_str()));
     OK(merged.set("AWS_SHARED_CREDENTIALS_FILE", credentials_path.c_str()));
     OK(merged.set("AWS_PROFILE", "work"));
     auto profile = load(merged);
-    expect_credentials(__LINE__, profile, "FROM_CREDENTIALS", "from-config",
-                       "sess-from-credentials", "us-east-2");
+    // The keys of the credentials file also win over the credential_process.
+    expect_credentials(__LINE__, profile, "FROM_CREDENTIALS", "from-credentials", "", "us-east-2");
     if (profile)
         EQ(profile->expires_at, 0);
 
@@ -219,6 +222,19 @@ void profile_values() {
     ConfigBuilder secret_only = empty_builder();
     OK(secret_only.set("AWS_SHARED_CREDENTIALS_FILE", secret_only_path.c_str()));
     denied(__LINE__, load(secret_only), "AWS profile access key and secret must be set together");
+
+    // Half a key in one file is not completed with the other half of another key.
+    const std::string whole_path =
+        tree.write("whole", "[default]\naws_access_key_id = FROM_CONFIG\n"
+                            "aws_secret_access_key = from-config\n");
+    ConfigBuilder split = empty_builder();
+    OK(split.set("AWS_CONFIG_FILE", whole_path.c_str()));
+    OK(split.set("AWS_SHARED_CREDENTIALS_FILE", secret_only_path.c_str()));
+    denied(__LINE__, load(split), "AWS profile access key and secret must be set together");
+    const std::string token_only_path =
+        tree.write("token-only", "[default]\naws_session_token = stray\n");
+    OK(split.set("AWS_SHARED_CREDENTIALS_FILE", token_only_path.c_str()));
+    expect_credentials(__LINE__, load(split), "FROM_CONFIG", "from-config", "", "");
 
     const std::string sso_session_path =
         tree.write("sso-session", "[default]\nsso_session = corp\nsso_account_id = 1234\n");
@@ -256,9 +272,10 @@ void profile_values() {
     constexpr std::string_view chained =
         "AWS chained AssumeRole profiles require a custom credential provider; "
         "credential_process and web identity profiles are supported natively";
+    // On its own the variable does not say how to assume the role, so the chain goes on.
     ConfigBuilder role_from_option = empty_builder();
     OK(role_from_option.set("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/karu"));
-    denied(__LINE__, load(role_from_option), chained);
+    expect_credentials(__LINE__, load(role_from_option), "", "", "", "");
 
     const std::string role_config =
         tree.write("role", "[default]\nrole_arn = arn:aws:iam::123456789012:role/karu\n");
@@ -499,7 +516,7 @@ void web_identity_success() {
 void container_endpoint_rules() {
     SECTION("AWS container endpoint allowlist");
     constexpr std::string_view unsafe =
-        "AWS_CONTAINER_CREDENTIALS_FULL_URI must use HTTPS or a loopback/ECS host";
+        "AWS_CONTAINER_CREDENTIALS_FULL_URI must use HTTPS or a loopback, ECS or EKS host";
     // None of these opens a socket or resolves a name: the check is pure string
     // work and every input fails it.
     const auto rejected = [&](int line, const char* uri) {
@@ -522,8 +539,18 @@ void container_endpoint_rules() {
     // ']' is found but what follows it is not a port.
     rejected(__LINE__, "http://[::1]x:8080/creds");
     // A closing bracket at the very end of the authority, and a host that is
-    // not one of the four accepted literals.
+    // not one of the accepted literals.
     rejected(__LINE__, "http://[fe80::1]/creds");
+
+    // The invalid header stops an accepted host before any connection.
+    for (const char* uri :
+         {"http://169.254.170.23/v1/credentials", "http://[fd00:ec2::23]/v1/creds",
+          "http://169.254.170.2/v2/creds", "http://127.0.0.1/creds"}) {
+        ConfigBuilder builder = empty_builder();
+        OK(builder.set("AWS_CONTAINER_CREDENTIALS_FULL_URI", uri));
+        OK(builder.set("AWS_CONTAINER_AUTHORIZATION_TOKEN", "a\nb"));
+        denied(__LINE__, load(builder), "credential header is invalid");
+    }
 
     const auto relative_rejected = [&](int line, const char* uri) {
         ConfigBuilder builder = empty_builder();
@@ -588,19 +615,34 @@ void container_requests() {
     contains(__LINE__, after_file_token, "\"authorization\": \"Bearer fixture-token\"");
     lacks(__LINE__, after_file_token, "  Bearer fixture-token");
 
-    // A direct token wins outright: the token file here does not exist, so any
-    // attempt to read it would surface as "cannot open".
-    ConfigBuilder direct_token = empty_builder();
-    OK(direct_token.set("AWS_CONTAINER_CREDENTIALS_FULL_URI",
-                        fixture_url("/aws/container/ok").c_str()));
-    OK(direct_token.set("AWS_CONTAINER_AUTHORIZATION_TOKEN", "Bearer fixture-token"));
-    OK(direct_token.set("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-                        tree.absent("absent-token").c_str()));
+    // The file is renewed while the container runs, so it wins over the variable.
+    ConfigBuilder both_tokens = empty_builder();
+    OK(both_tokens.set("AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                       fixture_url("/aws/container/ok").c_str()));
+    OK(both_tokens.set("AWS_CONTAINER_AUTHORIZATION_TOKEN", "Bearer direct-token"));
+    OK(both_tokens.set("AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE", token_path.c_str()));
     reset_fixture_requests(__LINE__);
-    expect_credentials(__LINE__, load(direct_token), "ASIACONTAINER", "container-secret",
+    expect_credentials(__LINE__, load(both_tokens), "ASIACONTAINER", "container-secret",
                        "container-token", "");
-    contains(__LINE__, fixture_request_body(__LINE__, "/_requests"),
-             "\"authorization\": \"Bearer fixture-token\"");
+    EQS(request_field(last_request("/aws/container/ok"), "authorization"), "Bearer fixture-token");
+
+    // A token for this path replaces the file that the container set.
+    OK(both_tokens.set_path("/vsis3/bucket", "AWS_CONTAINER_AUTHORIZATION_TOKEN",
+                            "Bearer direct-token"));
+    expect_credentials(__LINE__, load(both_tokens), "ASIACONTAINER", "container-secret",
+                       "container-token", "");
+    EQS(request_field(last_request("/aws/container/ok"), "authorization"), "Bearer direct-token");
+
+    // The same rule picks the endpoint. This relative URI is not a valid one.
+    ConfigBuilder both_endpoints = empty_builder();
+    OK(both_endpoints.set("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "/creds#fragment"));
+    OK(both_endpoints.set("AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                          fixture_url("/aws/container/ok").c_str()));
+    denied_prefix(__LINE__, load(both_endpoints), "AWS_CONTAINER_CREDENTIALS_FULL_URI must use");
+    OK(both_endpoints.set_path("/vsis3/bucket", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                               fixture_url("/aws/container/ok").c_str()));
+    expect_credentials(__LINE__, load(both_endpoints), "ASIACONTAINER", "container-secret",
+                       "container-token", "");
 
     ConfigBuilder absent_token_file = empty_builder();
     OK(absent_token_file.set("AWS_CONTAINER_CREDENTIALS_FULL_URI", "http://127.0.0.1:9/creds"));
@@ -682,17 +724,101 @@ void instance_metadata_gate() {
         }
     }
 
-    // The metadata requests go through the fixture as a proxy; NO_PROXY is cleared
-    // so they cannot reach the real link-local address.
-    const ScopedEnvironment lower_bypass{"no_proxy", nullptr};
-    const ScopedEnvironment upper_bypass{"NO_PROXY", nullptr};
+    // The fixture stands in for the link-local service.
     ConfigBuilder metadata = empty_builder();
     OK(metadata.set("AWS_EC2_METADATA_DISABLED", "NO"));
-    OK(metadata.set("KARU_HTTP_PROXY", fixture_url("").c_str()));
-    denied(__LINE__, load(metadata),
-           "/vsis3/bucket/key: no AWS credentials (AWS profile 'default' was not found; IMDS "
-           "role request returned HTTP 404); set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, "
-           "install a custom provider, or set AWS_NO_SIGN_REQUEST=YES for a public object");
+    const auto load_from = [&](const char* route) {
+        return backends::load_aws_credentials(must_freeze(metadata), "/vsis3/bucket/key",
+                                              fixture_url(route));
+    };
+    denied(__LINE__, load_from("/imds-without-role"),
+           "no AWS credentials (AWS profile 'default' was not found; IMDS role request returned "
+           "HTTP 404); set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, install a custom provider, "
+           "or set AWS_NO_SIGN_REQUEST=YES for a public object");
+
+    auto instance = load_from("/imds");
+    expect_credentials(__LINE__, instance, "ASIAINSTANCE", "instance-secret", "instance-token", "");
+    if (instance)
+        OK(instance->expires_at > static_cast<std::int64_t>(std::time(nullptr)));
+}
+
+void session_token_scope() {
+    SECTION("AWS session token scope");
+    // Keys for one bucket do not take the token of the client-wide keys.
+    ConfigBuilder builder = empty_builder();
+    OK(builder.set("AWS_ACCESS_KEY_ID", "ASIAWIDE"));
+    OK(builder.set("AWS_SECRET_ACCESS_KEY", "wide-secret"));
+    OK(builder.set("AWS_SESSION_TOKEN", "wide-token"));
+    OK(builder.set_path("/vsis3/bucket", "AWS_ACCESS_KEY_ID", "AKIABUCKET"));
+    OK(builder.set_path("/vsis3/bucket", "AWS_SECRET_ACCESS_KEY", "bucket-secret"));
+    expect_credentials(__LINE__, load(builder), "AKIABUCKET", "bucket-secret", "", "");
+    auto elsewhere = backends::load_aws_credentials(must_freeze(builder), "/vsis3/other/key");
+    expect_credentials(__LINE__, elsewhere, "ASIAWIDE", "wide-secret", "wide-token", "");
+    // A token set for the bucket belongs to its keys, and so does a renewed one.
+    OK(builder.set_path("/vsis3/bucket/key", "AWS_SESSION_TOKEN", "bucket-token"));
+    expect_credentials(__LINE__, load(builder), "AKIABUCKET", "bucket-secret", "bucket-token", "");
+
+    // Either half of the keys decides whether the token goes with them.
+    ConfigBuilder secret = empty_builder();
+    OK(secret.set("AWS_ACCESS_KEY_ID", "AKIAWIDE"));
+    OK(secret.set("AWS_SESSION_TOKEN", "wide-token"));
+    OK(secret.set_path("/vsis3/bucket", "AWS_SECRET_ACCESS_KEY", "bucket-secret"));
+    expect_credentials(__LINE__, load(secret), "AKIAWIDE", "bucket-secret", "", "");
+}
+
+void unreadable_default_files() {
+#ifndef _WIN32
+    SECTION("default files of another user");
+    if (::geteuid() == 0) {
+        std::printf("  skipped: root can read every file\n");
+        return;
+    }
+    const TempTree tree("aws_unreadable");
+    const std::string credentials = tree.write(".aws/credentials", "[default]\n");
+    const std::string directory = tree.root() + "/.aws";
+    std::vector<std::unique_ptr<ScopedEnvironment>> overrides;
+    config_options::for_each_environment([&](const char* name) {
+        overrides.push_back(std::make_unique<ScopedEnvironment>(name, nullptr));
+    });
+    overrides.push_back(std::make_unique<ScopedEnvironment>("HOME", tree.root().c_str()));
+    ConfigBuilder builder(true);
+    OK(builder.set("AWS_EC2_METADATA_DISABLED", "YES"));
+
+    // Neither a file nor a directory that this user cannot open ends the chain.
+    EQ(::chmod(credentials.c_str(), 0), 0);
+    expect_credentials(__LINE__, load(builder), "", "", "", "");
+    EQ(::chmod(directory.c_str(), 0), 0);
+    expect_credentials(__LINE__, load(builder), "", "", "", "");
+    EQ(::chmod(directory.c_str(), 0700), 0);
+
+    // A file that the user named does.
+    OK(builder.set("AWS_SHARED_CREDENTIALS_FILE", credentials.c_str()));
+    denied_prefix(__LINE__, load(builder), "AWS shared credentials: cannot open '");
+    EQ(::chmod(credentials.c_str(), 0600), 0);
+#endif
+}
+
+void sts_endpoints() {
+    SECTION("AWS STS endpoints");
+    const TempTree tree("aws_sts");
+    const std::string token = tree.write("token", "fixture-token\n");
+    // The proxy sees the host of the endpoint and refuses the tunnel.
+    const auto host_for = [&](const char* region) {
+        ConfigBuilder builder = empty_builder();
+        OK(builder.set("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/karu"));
+        OK(builder.set("AWS_WEB_IDENTITY_TOKEN_FILE", token.c_str()));
+        OK(builder.set("KARU_HTTP_PROXY", fixture_url("").c_str()));
+        if (region != nullptr)
+            OK(builder.set("AWS_REGION", region));
+        reset_fixture_requests(__LINE__);
+        denied_prefix(__LINE__, load(builder), "credential endpoint: ");
+        return fixture_request_body(__LINE__, "/_requests");
+    };
+    const ScopedEnvironment lower_bypass{"no_proxy", nullptr};
+    const ScopedEnvironment upper_bypass{"NO_PROXY", nullptr};
+    contains(__LINE__, host_for(nullptr), "\"path\": \"sts.amazonaws.com:443\"");
+    contains(__LINE__, host_for("eu-south-2"), "\"path\": \"sts.eu-south-2.amazonaws.com:443\"");
+    contains(__LINE__, host_for("cn-north-1"), "\"path\": \"sts.cn-north-1.amazonaws.com.cn:443\"");
 }
 
 void web_identity_token_path_expansion() {
@@ -735,6 +861,9 @@ void test_aws_credentials() {
     container_requests();
     instance_metadata_gate();
     web_identity_token_path_expansion();
+    session_token_scope();
+    unreadable_default_files();
+    sts_endpoints();
 }
 
 } // namespace karu::test

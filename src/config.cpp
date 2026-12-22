@@ -246,15 +246,14 @@ std::expected<void, std::string> ConfigBuilder::set_path(std::string_view prefix
     if (canonical_name.starts_with("KARU_"))
         return std::unexpected(canonical_name + " is client-wide and cannot be path-specific");
 
-    auto rule = std::ranges::find(paths_, canonical_prefix, &PathOptions::prefix);
-    if (rule == paths_.end()) {
-        paths_.push_back(PathOptions{.prefix = canonical_prefix, .values = {}});
-        rule = std::prev(paths_.end());
+    if (value != nullptr) {
+        paths_[canonical_prefix][canonical_name] = value;
+        return {};
     }
-    if (value == nullptr) {
-        rule->values.erase(canonical_name);
-    } else {
-        rule->values[canonical_name] = value;
+    if (const auto rule = paths_.find(canonical_prefix); rule != paths_.end()) {
+        rule->second.erase(canonical_name);
+        if (rule->second.empty())
+            paths_.erase(rule);
     }
     return {};
 }
@@ -272,27 +271,31 @@ ConfigBuilder::set_provider(karu_credentials_kind kind, karu_credentials_provide
         providers_.erase(static_cast<int>(kind));
         return {};
     }
-    providers_[static_cast<int>(kind)] =
-        std::make_shared<CredentialCallback>(provider, user_data, release);
+    // Take ownership last: user_data still belongs to the caller if this throws.
+    auto callback = std::make_shared<CredentialCallback>(provider, user_data, nullptr);
+    providers_.insert_or_assign(static_cast<int>(kind), callback);
+    callback->release = release;
     return {};
+}
+
+const PathRules::value_type* ConfigSnapshot::path_rule(std::string_view canonical_path,
+                                                       const std::string& canonical_name) const {
+    const PathRules::value_type* best = nullptr;
+    for (const PathRules::value_type& rule : paths_) {
+        const auto& [prefix, options] = rule;
+        if (path_prefix_matches(canonical_path, prefix) && options.contains(canonical_name) &&
+            (best == nullptr || prefix.size() > best->first.size())) {
+            best = &rule;
+        }
+    }
+    return best;
 }
 
 std::string ConfigSnapshot::option(std::string_view path, std::string_view name,
                                    std::string_view fallback) const {
     const std::string canonical_name = canonical_option_name(name);
-    const std::string canonical_path = canonical_vsi_path(path);
-    const PathOptions* best = nullptr;
-    for (const PathOptions& candidate : paths_) {
-        if (!path_prefix_matches(canonical_path, candidate.prefix) ||
-            !candidate.values.contains(canonical_name)) {
-            continue;
-        }
-        if (best == nullptr || candidate.prefix.size() > best->prefix.size()) {
-            best = &candidate;
-        }
-    }
-    if (best != nullptr)
-        return best->values.at(canonical_name);
+    if (const auto* rule = path_rule(canonical_vsi_path(path), canonical_name))
+        return rule->second.at(canonical_name);
     if (const std::string* value = find(explicit_, canonical_name))
         return *value;
     if (const std::string* value = find(environment_, canonical_name))
@@ -303,6 +306,24 @@ std::string ConfigSnapshot::option(std::string_view path, std::string_view name,
 bool ConfigSnapshot::has_option(std::string_view path, std::string_view name) const {
     const std::string sentinel("\0missing", 8);
     return option(path, name, sentinel) != sentinel;
+}
+
+std::size_t ConfigSnapshot::specificity(std::string_view path, std::string_view name) const {
+    const std::string canonical_name = canonical_option_name(name);
+    if (const auto* rule = path_rule(canonical_vsi_path(path), canonical_name))
+        return 2 + rule->first.size();
+    if (explicit_.contains(canonical_name))
+        return 2;
+    return environment_.contains(canonical_name) ? 1 : 0;
+}
+
+std::string_view ConfigSnapshot::preferred(std::string_view path, std::string_view first,
+                                           std::string_view second) const {
+    if (option(path, second).empty())
+        return first;
+    return option(path, first).empty() || specificity(path, second) > specificity(path, first)
+               ? second
+               : first;
 }
 
 std::shared_ptr<CredentialCallback> ConfigSnapshot::provider(karu_credentials_kind kind) const {
@@ -318,18 +339,10 @@ std::string ConfigSnapshot::scope_key(std::string_view path,
     std::string result;
     for (std::string_view raw_name : names) {
         const std::string name = canonical_option_name(raw_name);
-        const PathOptions* best = nullptr;
-        for (const PathOptions& candidate : paths_) {
-            if (!path_prefix_matches(canonical_path, candidate.prefix) ||
-                !candidate.values.contains(name))
-                continue;
-            if (best == nullptr || candidate.prefix.size() > best->prefix.size())
-                best = &candidate;
-        }
         result += name;
         result.push_back('=');
-        if (best != nullptr)
-            result += best->prefix;
+        if (const auto* rule = path_rule(canonical_path, name))
+            result += rule->first;
         else if (explicit_.contains(name))
             result += "explicit";
         else if (environment_.contains(name))
@@ -427,13 +440,14 @@ std::expected<ConfigSnapshot, std::string> ConfigBuilder::freeze() const {
     result.system_ca_bundle_ = system_ca_bundle_;
     result.discover_default_credentials_ = discover_default_credentials_;
 
-    if (auto valid = validate_values(result.environment_); !valid)
+    // An environment value that is overridden is never used, so it may be invalid.
+    OptionMap effective = result.explicit_;
+    effective.insert(result.environment_.begin(), result.environment_.end());
+    if (auto valid = validate_values(effective); !valid)
         return std::unexpected(valid.error());
-    if (auto valid = validate_values(result.explicit_); !valid)
-        return std::unexpected(valid.error());
-    for (const PathOptions& rule : result.paths_) {
-        if (auto valid = validate_values(rule.values); !valid)
-            return std::unexpected(rule.prefix + ": " + valid.error());
+    for (const auto& [prefix, options] : result.paths_) {
+        if (auto valid = validate_values(options); !valid)
+            return std::unexpected(prefix + ": " + valid.error());
     }
 
     const auto global = [&](std::string_view name, std::string_view fallback) {

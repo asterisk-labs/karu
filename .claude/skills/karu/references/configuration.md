@@ -108,7 +108,7 @@ config.set_path("s3://minio-bucket/", "AWS_REGION", "us-east-1").value();
 | `KARU_COALESCE_AMPLIFICATION` | 16 | 1 to 1048576 | most transferred bytes per requested byte |
 | `KARU_RANGE_FALLBACK_LIMIT` | 8388608 | 0 and up | largest prefix discarded when a server ignores `Range`; 0 refuses every nonzero offset |
 | `KARU_MAX_ATTEMPTS` | 8 | 1 to 16 | total attempts for transient failures; at most 3 when the host does not resolve or refuses the connection |
-| `KARU_REQUEST_TIMEOUT` | 120 | 0 to 86400 s | whole logical read: credentials, attempts and waits; also kills `credential_process`; 0 disables |
+| `KARU_REQUEST_TIMEOUT` | 120 | 0 to 86400 s | the credential lookup, attempts and waits of one transfer, not its time in a queue; also kills `credential_process`; 0 disables |
 | `KARU_CONNECT_TIMEOUT` | 30 | 1 to 3600 s | connection setup |
 | `KARU_LOW_SPEED_TIME` | 60 | 0 to 3600 s | abort when slower than the limit for this long |
 | `KARU_LOW_SPEED_LIMIT` | 1024 | 0 and up, bytes/s | low-speed threshold |
@@ -164,7 +164,8 @@ Tuning notes:
   See `ca_default_to_clear` in `src/backends/credentials.cpp`.
 - The bundle cache lasts up to 24 hours; bundle updates may wait until it expires.
 - Credential endpoints (STS, OAuth, metadata services) use the same CA, proxy,
-  User-Agent and HTTP version settings.
+  User-Agent and HTTP version settings, except that loopback and link-local ones never use
+  a proxy.
 
 ## 6. Signed or anonymous by default
 

@@ -264,8 +264,7 @@ void direct_option_cases() {
         EQS(hmac->bearer_token, "");
     }
 
-    const std::string half_message =
-        std::string(OBJECT_PATH) + ": GCS HMAC access key and secret must be set together";
+    const std::string half_message = "GCS HMAC access key and secret must be set together";
     auto key_only = empty_builder();
     OK(key_only.set("GCS_HMAC_ACCESS_KEY_ID", "GOOG1EXAMPLE"));
     check_error(__LINE__, load(key_only), half_message);

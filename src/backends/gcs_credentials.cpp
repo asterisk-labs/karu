@@ -275,8 +275,7 @@ std::expected<ProviderCredentials, RequestError> load_gcs_credentials(const Conf
     if (!direct.access_key_id.empty() || !direct.secret_access_key.empty()) {
         if (direct.access_key_id.empty() || direct.secret_access_key.empty()) {
             return std::unexpected(RequestError{
-                KARU_ERR_CREDENTIALS,
-                std::string(path) + ": GCS HMAC access key and secret must be set together"});
+                KARU_ERR_CREDENTIALS, "GCS HMAC access key and secret must be set together"});
         }
         return direct;
     }
@@ -295,7 +294,9 @@ std::expected<ProviderCredentials, RequestError> load_gcs_credentials(const Conf
         else
             adc_path = config.default_gcloud_adc_path();
         if (!adc_path.empty()) {
-            auto exists = path_exists(adc_path, "Google application credentials");
+            auto exists =
+                path_exists(adc_path, "Google application credentials",
+                            cloud_config.empty() ? PathSource::standard : PathSource::named);
             if (!exists)
                 return std::unexpected(exists.error());
             if (!*exists)

@@ -12,19 +12,26 @@
 #include <curl/curl.h>
 #include <filesystem>
 #include <fstream>
-#include <iomanip>
 #include <limits>
-#include <locale>
 #include <memory>
 #include <openssl/pem.h>
 #include <ranges>
 #include <span>
 #include <sstream>
+#include <thread>
 #include <unordered_map>
 
 namespace karu::backends {
 
-std::expected<bool, RequestError> path_exists(const std::string& path, std::string_view purpose) {
+std::expected<bool, RequestError> path_exists(const std::string& path, std::string_view purpose,
+                                              PathSource source) {
+    if (source == PathSource::standard) {
+        os::File file;
+        const std::error_code refused = file.open(path);
+        if (refused == std::errc::permission_denied ||
+            refused == std::errc::operation_not_permitted)
+            return false;
+    }
     const auto native = os::checked_path(path);
     std::error_code error = native ? std::error_code{} : native.error();
     const bool exists = native && std::filesystem::exists(*native, error);
@@ -293,18 +300,27 @@ std::string failed_response(const HttpResponse& response) {
 
 namespace {
 
+constexpr int kCredentialAttempts = 3;
+constexpr std::chrono::milliseconds kCredentialRetryDelay{200};
+
+struct CollectedBody {
+    std::string& text;
+    bool out_of_memory = false;
+};
+
 std::size_t collect_body(char* data, std::size_t size, std::size_t count,
                          void* user_data) noexcept {
     if (size != 0 && count > std::numeric_limits<std::size_t>::max() / size)
         return 0;
     const std::size_t length = size * count;
     constexpr std::size_t limit = 1u << 20;
-    auto& result = *static_cast<std::string*>(user_data);
-    if (length > limit - std::min(result.size(), limit))
+    auto& collected = *static_cast<CollectedBody*>(user_data);
+    if (length > limit - std::min(collected.text.size(), limit))
         return 0;
     try {
-        result.append(data, length);
+        collected.text.append(data, length);
     } catch (...) {
+        collected.out_of_memory = true;
         return 0;
     }
     return length;
@@ -436,11 +452,12 @@ credential_request(std::string_view method, const std::string& url, std::string_
         list.reset(appended);
     }
     HttpResponse response;
+    CollectedBody collected{response.body};
     std::array<char, CURL_ERROR_SIZE> error{};
     auto configured = set_credential_options(
         easy.get(), CURLOPT_URL, url.c_str(), CURLOPT_NOSIGNAL, 1L, CURLOPT_CONNECTTIMEOUT,
         timeout_seconds, CURLOPT_TIMEOUT, timeout_seconds * 2, CURLOPT_WRITEFUNCTION, collect_body,
-        CURLOPT_WRITEDATA, &response.body, CURLOPT_ERRORBUFFER, error.data(), CURLOPT_HTTP_VERSION,
+        CURLOPT_WRITEDATA, &collected, CURLOPT_ERRORBUFFER, error.data(), CURLOPT_HTTP_VERSION,
         curl_http_version(options.version));
     if (!configured)
         return std::unexpected(configured.error());
@@ -466,8 +483,13 @@ credential_request(std::string_view method, const std::string& url, std::string_
     }
     if (!configured)
         return std::unexpected(configured.error());
-    if (!options.proxy.empty()) {
-        configured = set_credential_option(easy.get(), CURLOPT_PROXY, options.proxy.c_str());
+    // A proxy cannot reach this machine's own services, and must not see their
+    // tokens. An empty name also turns off the proxy variables of libcurl.
+    const auto parts = split_url(url);
+    const bool local = parts && is_local_host(authority_host(parts->authority));
+    if (local || !options.proxy.empty()) {
+        configured =
+            set_credential_option(easy.get(), CURLOPT_PROXY, local ? "" : options.proxy.c_str());
         if (!configured)
             return std::unexpected(configured.error());
     }
@@ -519,8 +541,20 @@ credential_request(std::string_view method, const std::string& url, std::string_
     if (!configured)
         return std::unexpected(configured.error());
 
-    const CURLcode code = curl_easy_perform(easy.get());
-    curl_easy_getinfo(easy.get(), CURLINFO_RESPONSE_CODE, &response.status);
+    CURLcode code = CURLE_OK;
+    for (int attempt = 0;; ++attempt) {
+        response.body.clear();
+        code = curl_easy_perform(easy.get());
+        curl_easy_getinfo(easy.get(), CURLINFO_RESPONSE_CODE, &response.status);
+        // Metadata and token services throttle bursts of new processes.
+        const bool busy = response.status == 429 || response.status >= 500;
+        if (code != CURLE_OK || !busy || attempt + 1 == kCredentialAttempts)
+            break;
+        std::this_thread::sleep_for(kCredentialRetryDelay * (attempt + 1));
+    }
+    if (collected.out_of_memory)
+        return std::unexpected(
+            RequestError{KARU_ERR_NOMEM, "out of memory reading a credential response"});
     if (code != CURLE_OK) {
         return std::unexpected(
             RequestError{KARU_ERR_CREDENTIALS,
@@ -598,14 +632,63 @@ std::string rfc7231_date(std::time_t now) {
                   months[static_cast<std::size_t>(utc.tm_mon)], " ", time.data(), " GMT");
 }
 
-std::optional<std::int64_t> iso8601_epoch(std::string_view text) {
-    std::tm utc{};
-    std::istringstream stream(std::string(text.substr(0, 19)));
-    stream.imbue(std::locale::classic());
-    stream >> std::get_time(&utc, "%Y-%m-%dT%H:%M:%S");
-    if (stream.fail())
+namespace {
+
+// Takes a fixed number of digits, after an optional separator, from the front of text.
+std::optional<int> take_digits(std::string_view& text, std::string_view separator,
+                               std::size_t count) {
+    if (!text.starts_with(separator))
         return std::nullopt;
-    return static_cast<std::int64_t>(os::timegm(utc));
+    text.remove_prefix(separator.size());
+    const std::string_view digits = text.substr(0, count);
+    if (digits.size() != count || !std::ranges::all_of(digits, ascii_digit))
+        return std::nullopt;
+    text.remove_prefix(count);
+    int value = 0;
+    std::from_chars(digits.data(), digits.data() + digits.size(), value);
+    return value;
+}
+
+} // namespace
+
+std::optional<std::int64_t> iso8601_epoch(std::string_view text) {
+    const auto year = take_digits(text, "", 4);
+    const auto month = take_digits(text, "-", 2);
+    const auto day = take_digits(text, "-", 2);
+    const auto hour = take_digits(text, "T", 2);
+    const auto minute = take_digits(text, ":", 2);
+    const auto second = take_digits(text, ":", 2);
+    if (!year || !month || !day || !hour || !minute || !second)
+        return std::nullopt;
+    const std::chrono::year_month_day date{std::chrono::year(*year),
+                                           std::chrono::month(static_cast<unsigned>(*month)),
+                                           std::chrono::day(static_cast<unsigned>(*day))};
+    if (!date.ok() || *hour > 23 || *minute > 59 || *second > 60)
+        return std::nullopt;
+
+    if (text.starts_with('.')) {
+        const std::size_t end = text.find_first_not_of("0123456789", 1);
+        if (end == 1 || end == std::string_view::npos)
+            return std::nullopt;
+        text.remove_prefix(end);
+    }
+
+    // A time without a zone could be off by hours, so it is not guessed.
+    int offset_minutes = 0;
+    if (text.starts_with('+') || text.starts_with('-')) {
+        const int sign = text.front() == '+' ? 1 : -1;
+        text.remove_prefix(1);
+        const auto hours = take_digits(text, "", 2);
+        const auto minutes = take_digits(text, text.starts_with(':') ? ":" : "", 2);
+        if (!hours || !minutes || *hours > 23 || *minutes > 59 || !text.empty())
+            return std::nullopt;
+        offset_minutes = sign * (*hours * 60 + *minutes);
+    } else if (text != "Z") {
+        return std::nullopt;
+    }
+
+    const std::int64_t days = std::chrono::sys_days(date).time_since_epoch().count();
+    return days * 86400 + (*hour * 60 + *minute - offset_minutes) * 60 + *second;
 }
 
 IniFile parse_ini(std::string_view contents) {
@@ -617,8 +700,11 @@ IniFile parse_ini(std::string_view contents) {
         line = trim(std::move(line));
         if (line.empty() || line.starts_with('#') || line.starts_with(';'))
             continue;
-        if (line.front() == '[' && line.back() == ']') {
-            section = trim(line.substr(1, line.size() - 2));
+        if (line.front() == '[') {
+            // A comment may follow the name. An unclosed header starts no
+            // profile, but its keys must not land in the previous one either.
+            const std::size_t end = line.find(']');
+            section = end == std::string::npos ? "" : trim(line.substr(1, end - 1));
             continue;
         }
         const std::size_t separator = line.find_first_of("=:");
@@ -654,7 +740,7 @@ copy_callback_credentials(const std::shared_ptr<CredentialCallback>& callback,
     if (status != KARU_OK) {
         return std::unexpected(RequestError{
             status < 0 ? status : KARU_ERR_CREDENTIALS,
-            concat(path, ": custom credential provider returned ", karu_status_string(status))});
+            concat("custom credential provider returned ", karu_status_string(status))});
     }
     const auto copy = [](const char* value) { return value == nullptr ? "" : value; };
     return ProviderCredentials{copy(raw.access_key_id),

@@ -32,6 +32,8 @@ void store_payload(Transfer& transfer, const void* data, std::size_t size) noexc
 [[nodiscard]] std::expected<void, std::string> configure(Transfer& transfer, CURLSH* share,
                                                          const ClientOptions& options);
 
+// Runs the checks of the first body byte on a response that had no body.
+void finish_response(Transfer& transfer) noexcept;
 // Keep a partial response only if the retry can request the same version.
 void plan_resume(Transfer& transfer);
 // Prefer the caller's condition over an ETag saved for resumption.
@@ -77,7 +79,8 @@ struct RangeStats {
 
 struct RangeReply {
     std::uint64_t total = 0;
-    // The bytes stored at the destination start at this offset.
+    // The bytes stored at the destination start at this offset. They are all the
+    // object has in the range, never fewer.
     std::uint64_t first = 0;
     std::uint64_t got = 0;
     // Strong entity tag with its quotes, or empty.

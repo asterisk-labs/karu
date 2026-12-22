@@ -3,6 +3,7 @@
 #include "../text.hpp"
 #include "aws_profile.hpp"
 #include "credentials.hpp"
+#include "s3_signing.hpp"
 #include "url.hpp"
 
 #include <charconv>
@@ -18,23 +19,20 @@ bool safe_container_endpoint(std::string_view url) {
     const std::string scheme = lower(parts->scheme);
     if (scheme == "https")
         return true;
-    if (scheme != "http" || parts->authority.find('@') != std::string::npos)
+    if (scheme != "http")
         return false;
 
-    std::string host;
-    if (parts->authority.starts_with('[')) {
-        const std::size_t closing = parts->authority.find(']');
-        if (closing == std::string::npos)
-            return false;
-        host = parts->authority.substr(1, closing - 1);
-        if (closing + 1 < parts->authority.size() && parts->authority[closing + 1] != ':')
-            return false;
-    } else {
-        const std::size_t colon = parts->authority.find(':');
-        host = parts->authority.substr(0, colon);
-    }
-    host = lower(std::move(host));
-    return host == "127.0.0.1" || host == "::1" || host == "localhost" || host == "169.254.170.2";
+    // Loopback, then the ECS and EKS Pod Identity agents.
+    const std::string host = authority_host(parts->authority);
+    return host == "127.0.0.1" || host == "::1" || host == "localhost" || host == "169.254.170.2" ||
+           host == "169.254.170.23" || host == "fd00:ec2::23";
+}
+
+// Session tokens of the global endpoint do not work in opt-in regions.
+std::string default_sts_endpoint(std::string_view region) {
+    return region.empty() || !valid_aws_region(region)
+               ? "https://sts.amazonaws.com/"
+               : concat("https://sts.", region, ".", aws_dns_suffix(region), "/");
 }
 
 std::expected<ProviderCredentials, RequestError>
@@ -85,17 +83,16 @@ std::string metadata_failure(std::string_view step,
 }
 
 // IMDSv2. The error names the step that failed.
-std::expected<ProviderCredentials, std::string> instance_metadata(long timeout,
-                                                                  const HttpRequestOptions& http) {
-    constexpr std::string_view roles =
-        "http://169.254.169.254/latest/meta-data/iam/security-credentials/";
+std::expected<ProviderCredentials, std::string>
+instance_metadata(std::string_view service, long timeout, const HttpRequestOptions& http) {
+    const std::string roles = concat(service, "/latest/meta-data/iam/security-credentials/");
     auto token =
-        credential_request("PUT", "http://169.254.169.254/latest/api/token", {},
+        credential_request("PUT", concat(service, "/latest/api/token"), {},
                            {{"X-aws-ec2-metadata-token-ttl-seconds", "21600"}}, timeout, http);
     if (!token || token->status < 200 || token->status >= 300)
         return std::unexpected(metadata_failure("IMDS token request", token));
     const std::vector<Header> headers{{"X-aws-ec2-metadata-token", trim(token->body)}};
-    auto role_name = credential_request("GET", std::string(roles), {}, headers, timeout, http);
+    auto role_name = credential_request("GET", roles, {}, headers, timeout, http);
     if (!role_name || role_name->status < 200 || role_name->status >= 300)
         return std::unexpected(metadata_failure("IMDS role request", role_name));
     auto response = credential_request("GET", concat(roles, form_encode(trim(role_name->body))), {},
@@ -113,20 +110,17 @@ std::expected<ProviderCredentials, std::string> instance_metadata(long timeout,
 
 std::expected<ProviderCredentials, RequestError> load_aws_credentials(const ConfigSnapshot& config,
                                                                       std::string_view path) {
+    return load_aws_credentials(config, path, "http://169.254.169.254");
+}
+
+std::expected<ProviderCredentials, RequestError>
+load_aws_credentials(const ConfigSnapshot& config, std::string_view path,
+                     std::string_view metadata_service) {
     // Keep this order in sync with CONFIGURATION.md: explicit values, profile
     // or web identity, container credentials, then instance metadata.
-    ProviderCredentials direct;
-    direct.access_key_id = config.option(path, "AWS_ACCESS_KEY_ID");
-    direct.secret_access_key = config.option(path, "AWS_SECRET_ACCESS_KEY");
-    direct.session_token = config.option(path, "AWS_SESSION_TOKEN");
-    if (!direct.access_key_id.empty() || !direct.secret_access_key.empty()) {
-        if (direct.access_key_id.empty() || direct.secret_access_key.empty()) {
-            return std::unexpected(RequestError{
-                KARU_ERR_CREDENTIALS,
-                std::string(path) + ": AWS access key and secret must be set together"});
-        }
+    auto direct = credentials_from_options(config, path, "AWS", "AWS");
+    if (!direct || !direct->access_key_id.empty())
         return direct;
-    }
 
     const std::string profile = config.option(path, "AWS_PROFILE", "default");
     const bool profile_was_explicit = config.has_option(path, "AWS_PROFILE");
@@ -143,17 +137,20 @@ std::expected<ProviderCredentials, RequestError> load_aws_credentials(const Conf
     std::string web_token = config.expand_user_path(config.option(
         path, "AWS_WEB_IDENTITY_TOKEN_FILE", loaded_profile->value("web_identity_token_file")));
     if (!role.empty() && !web_token.empty()) {
-        auto credentials =
-            aws_web_identity(role, web_token,
-                             config.option(path, "AWS_ROLE_SESSION_NAME",
-                                           loaded_profile->value("role_session_name")),
-                             config.option(path, "AWS_STS_ENDPOINT", "https://sts.amazonaws.com/"),
-                             config.http_options(path));
+        auto credentials = aws_web_identity(
+            role, web_token,
+            config.option(path, "AWS_ROLE_SESSION_NAME",
+                          loaded_profile->value("role_session_name")),
+            config.option(path, "AWS_STS_ENDPOINT",
+                          default_sts_endpoint(
+                              config.option(path, "AWS_REGION", loaded_profile->value("region")))),
+            config.http_options(path));
         if (credentials)
             credentials->region = loaded_profile->value("region");
         return credentials;
     }
-    if (!role.empty()) {
+    // AWS_ROLE_ARN alone names no way to assume the role, and other tools set it too.
+    if (!loaded_profile->value("role_arn").empty()) {
         return std::unexpected(
             RequestError{KARU_ERR_CREDENTIALS,
                          "AWS chained AssumeRole profiles require a custom credential provider; "
@@ -166,23 +163,27 @@ std::expected<ProviderCredentials, RequestError> load_aws_credentials(const Conf
     if (!profile_credentials->access_key_id.empty())
         return profile_credentials;
 
-    std::string container_url = config.option(path, "AWS_CONTAINER_CREDENTIALS_FULL_URI");
-    if (container_url.empty()) {
-        const std::string relative = config.option(path, "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI");
-        if (!relative.empty())
-            container_url = "http://169.254.170.2" + relative;
-    }
+    // As in the AWS SDKs, the relative URI and the token file win. An option set
+    // for this client or path still replaces one that the container set.
+    constexpr std::string_view relative_option = "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI";
+    constexpr std::string_view full_option = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
+    const std::string_view uri_option = config.preferred(path, relative_option, full_option);
+    std::string container_url = config.option(path, uri_option);
+    if (!container_url.empty() && uri_option == relative_option)
+        container_url.insert(0, "http://169.254.170.2");
     if (!container_url.empty()) {
         if (!safe_container_endpoint(container_url)) {
-            return std::unexpected(RequestError{
-                KARU_ERR_CREDENTIALS,
-                "AWS_CONTAINER_CREDENTIALS_FULL_URI must use HTTPS or a loopback/ECS host"});
+            return std::unexpected(RequestError{KARU_ERR_CREDENTIALS,
+                                                "AWS_CONTAINER_CREDENTIALS_FULL_URI must use "
+                                                "HTTPS or a loopback, ECS or EKS host"});
         }
-        std::string authorization = config.option(path, "AWS_CONTAINER_AUTHORIZATION_TOKEN");
-        const std::string token_file =
-            config.expand_user_path(config.option(path, "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE"));
-        if (authorization.empty() && !token_file.empty()) {
-            auto loaded = read_text_file(token_file, "AWS container authorization token");
+        constexpr std::string_view file_option = "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE";
+        const std::string_view token_option =
+            config.preferred(path, file_option, "AWS_CONTAINER_AUTHORIZATION_TOKEN");
+        std::string authorization = config.option(path, token_option);
+        if (!authorization.empty() && token_option == file_option) {
+            auto loaded = read_text_file(config.expand_user_path(authorization),
+                                         "AWS container authorization token");
             if (!loaded)
                 return std::unexpected(loaded.error());
             authorization = trim(*loaded);
@@ -225,7 +226,8 @@ std::expected<ProviderCredentials, RequestError> load_aws_credentials(const Conf
         !metadata_disabled && (config.discover_default_credentials() || metadata_setting);
     if (!try_imds)
         return ProviderCredentials{};
-    auto metadata = instance_metadata(metadata_timeout, config.http_options(path));
+    auto metadata =
+        instance_metadata(metadata_service, metadata_timeout, config.http_options(path));
     if (metadata)
         return std::move(*metadata);
     // The chain falls through silently, so this is the one place that says
@@ -233,7 +235,7 @@ std::expected<ProviderCredentials, RequestError> load_aws_credentials(const Conf
     const std::string profile_note =
         "AWS profile '" + profile + (loaded_profile->found ? "' has no keys" : "' was not found");
     return std::unexpected(RequestError{KARU_ERR_CREDENTIALS,
-                                        concat(path, ": no AWS credentials (", profile_note, "; ",
+                                        concat("no AWS credentials (", profile_note, "; ",
                                                metadata.error(), "); ", AWS_CREDENTIALS_REMEDY)});
 }
 

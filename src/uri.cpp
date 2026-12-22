@@ -83,24 +83,6 @@ std::expected<std::string, ResolveError> percent_decode(std::string_view text,
     return result;
 }
 
-std::string percent_encode(std::string_view text, bool keep_slash) {
-    static constexpr char HEX[] = "0123456789ABCDEF";
-    std::string result;
-    result.reserve(text.size());
-    for (const char c : text) {
-        if (ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' ||
-            (keep_slash && c == '/')) {
-            result.push_back(c);
-        } else {
-            const auto byte = static_cast<unsigned char>(c);
-            result.push_back('%');
-            result.push_back(HEX[byte >> 4]);
-            result.push_back(HEX[byte & 0x0f]);
-        }
-    }
-    return result;
-}
-
 std::expected<void, ResolveError> take_bytes_fragment(std::string& uri, std::uint64_t& offset,
                                                       std::uint64_t& length) {
     const std::size_t hash = uri.rfind('#');
@@ -286,6 +268,24 @@ std::expected<Resolved, ResolveError> terminal(std::string uri) {
 }
 
 } // namespace
+
+std::string percent_encode(std::string_view text, bool keep_slash) {
+    static constexpr char HEX[] = "0123456789ABCDEF";
+    std::string result;
+    result.reserve(text.size());
+    for (const char c : text) {
+        if (ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == '~' ||
+            (keep_slash && c == '/')) {
+            result.push_back(c);
+        } else {
+            const auto byte = static_cast<unsigned char>(c);
+            result.push_back('%');
+            result.push_back(HEX[byte >> 4]);
+            result.push_back(HEX[byte & 0x0f]);
+        }
+    }
+    return result;
+}
 
 std::string encode_path(std::string_view path) {
     return percent_encode(path, true);

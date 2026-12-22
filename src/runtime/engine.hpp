@@ -59,6 +59,13 @@ struct IoLoop {
     std::atomic<bool> cancellation_pending{false};
 };
 
+// What a probe learned about an object.
+struct ObjectState {
+    std::uint64_t size = 0;  // visible through the locator
+    std::uint64_t total = 0; // of the whole object
+    std::string etag;        // strong, or empty
+};
+
 class Engine {
   public:
     explicit Engine(ConfigSnapshot config);
@@ -73,11 +80,11 @@ class Engine {
 
     void cancel(BatchCore& batch);
     karu_status size_of(const Locator& locator, std::uint64_t& size);
-    karu_status object_info(const Locator& locator, std::uint64_t& size, std::string& etag);
+    karu_status object_info(const Locator& locator, ObjectState& object);
     // Stores the first head.size() and the last tail.size() visible bytes, or
     // all of them when the object is shorter.
     karu_status read_ends(const Locator& locator, std::span<std::byte> head,
-                          std::span<std::byte> tail, std::uint64_t& size, std::string& etag,
+                          std::span<std::byte> tail, ObjectState& object,
                           transport::RangeStats* stats = nullptr);
 
   private:
@@ -97,6 +104,11 @@ class Engine {
                          std::string_view context, std::string_view cause) noexcept;
     void deliver(Transfer& transfer, karu_status status, std::string_view detail) noexcept;
     void discard_transfer(std::unique_ptr<Transfer> transfer) noexcept;
+    // Removes one batch's transfers from a queue whose lock is held.
+    template <typename Queue> void discard_from(Queue& queue, const BatchCore& batch);
+    void
+    continue_with(std::unique_ptr<Transfer> transfer,
+                  const std::expected<ResolvedCredentials, RequestError>& credentials) noexcept;
     void discard_cancelled_http(IoLoop& loop);
     // Leaves the transfer with the caller if queueing throws.
     void queue_http(std::unique_ptr<Transfer>&& transfer);
@@ -134,6 +146,8 @@ class Engine {
     std::condition_variable credential_cv_;
     std::deque<std::unique_ptr<Transfer>> file_queue_;
     std::deque<std::unique_ptr<Transfer>> credential_queue_;
+    // Transfers waiting for a lookup that one worker is making, by its name.
+    std::unordered_map<std::string, std::vector<std::unique_ptr<Transfer>>> credential_lookups_;
 
     // Shared by all loops; each takes only as many transfers as it can run.
     std::mutex http_mutex_;

@@ -185,6 +185,36 @@ void run(karu_client* client, const karu_locator* locator, bool nomem_allowed, l
     karu_batch_free(batch);
 }
 
+karu_status unused_provider(void*, karu_credentials_kind, const char*, karu_credentials*) {
+    return KARU_ERR_CREDENTIALS;
+}
+
+void count_release(void* user_data) {
+    ++*static_cast<int*>(user_data);
+}
+
+// user_data changes hands only when the provider is installed.
+long provider_ownership() {
+    for (long point = 0;; ++point) {
+        karu_config* config = nullptr;
+        if (karu_config_create_empty(&config) != KARU_OK) {
+            check(false, "config create", point);
+            return point;
+        }
+        int released = 0;
+        caller_budget = point;
+        const karu_status status = karu_config_set_credentials_provider(
+            config, KARU_CREDENTIALS_AWS, unused_provider, &released, count_release);
+        caller_budget = -1;
+        check(status == KARU_OK || status == KARU_ERR_NOMEM, "set provider status", point);
+        check(released == 0, "release before the config is freed", point);
+        karu_config_free(config);
+        check(released == (status == KARU_OK ? 1 : 0), "release runs once, if at all", point);
+        if (status == KARU_OK || failures > 0)
+            return point;
+    }
+}
+
 // A hermetic client whose engine starts on its first submit.
 karu_client* make_client() {
     karu_config* config = nullptr;
@@ -196,30 +226,16 @@ karu_client* make_client() {
     return client;
 }
 
-} // namespace
-
-int main() {
-    is_caller = true;
-    const std::filesystem::path path =
-        std::filesystem::temp_directory_path() /
-        ("karu-oom-" + std::to_string(std::random_device{}()) + ".bin");
-    {
-        std::vector<char> bytes(kFileSize);
-        for (std::uint64_t index = 0; index < kFileSize; ++index)
-            bytes[index] = static_cast<char>(expected_byte(index));
-        std::ofstream(path, std::ios::binary).write(bytes.data(), kFileSize);
-    }
-    // Karu reads local paths as UTF-8; path.string() is the ANSI code page on Windows.
-    const std::u8string utf8 = path.u8string();
-    const std::string uri(utf8.begin(), utf8.end());
+// Fails the nth allocation of a read, for every n, first on the submitting thread
+// and then on the workers.
+void read_with_failures(const std::string& uri) {
     karu_locator* locator = nullptr;
     if (karu_resolve(uri.c_str(), &locator) != KARU_OK) {
-        std::fprintf(stderr, "FAIL: resolve (%s)\n", karu_last_error());
-        return 1;
+        check(false, "resolve", -1);
+        return;
     }
 
-    // Fail the nth allocation on the submitting thread, including the lazy
-    // engine start, the plan, the batch nodes and the drain.
+    // Includes the lazy engine start, the plan, the batch nodes and the drain.
     long caller_points = 0;
     for (;; ++caller_points) {
         karu_client* client = make_client();
@@ -235,7 +251,7 @@ int main() {
             break;
     }
 
-    // Fail the nth allocation on the workers that read and deliver.
+    // Includes delivery.
     long worker_points = 0;
     karu_client* client = make_client();
     if (client != nullptr) {
@@ -253,11 +269,34 @@ int main() {
     }
     karu_client_free(client);
     karu_locator_free(locator);
+    std::printf("%s: %ld caller and %ld worker allocation failures\n", uri.c_str(), caller_points,
+                worker_points);
+    check(caller_points > 0 && worker_points > 0, "both loops inject a failure", -1);
+}
+
+} // namespace
+
+// tests/http_server.py runs this and passes its port.
+int main(int argc, char** argv) {
+    is_caller = true;
+    if (argc != 2)
+        return 2;
+    const std::filesystem::path path =
+        std::filesystem::temp_directory_path() /
+        ("karu-oom-" + std::to_string(std::random_device{}()) + ".bin");
+    {
+        std::vector<char> bytes(kFileSize);
+        for (std::uint64_t index = 0; index < kFileSize; ++index)
+            bytes[index] = static_cast<char>(expected_byte(index));
+        std::ofstream(path, std::ios::binary).write(bytes.data(), kFileSize);
+    }
+    check(provider_ownership() > 0, "no failure injected while setting a provider", -1);
+    // Karu reads local paths as UTF-8; path.string() is the ANSI code page on Windows.
+    const std::u8string utf8 = path.u8string();
+    read_with_failures(std::string(utf8.begin(), utf8.end()));
+    read_with_failures("http://127.0.0.1:" + std::string(argv[1]) + "/object");
     std::error_code ignored;
     std::filesystem::remove(path, ignored);
-
-    std::printf("injected %ld caller and %ld worker allocation failures\n", caller_points,
-                worker_points);
     if (failures > 0) {
         std::fprintf(stderr, "%d failure(s)\n", failures);
         return 1;
